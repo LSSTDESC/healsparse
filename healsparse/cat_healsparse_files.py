@@ -49,6 +49,8 @@ def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
         nside_coverage_out,
     )
     cov_pixels, = np.nonzero(cov_map.coverage_mask)
+    if nside_coverage_out is None:
+        nside_coverage_out = cov_map.nside_coverage
 
     # Read in a pixel from the first map.
     map_temp = HealSparseMap.read(file_list[0], pixels=np.where(cov_index_maps[0] > 0)[0][0: 1])
