@@ -671,6 +671,140 @@ class DegradeMapTestCase(unittest.TestCase):
             if os.path.exists(self.test_dir):
                 shutil.rmtree(self.test_dir, True)
 
+    def test_degrade_wmean_weights_unchanged(self):
+        """
+        Test that degrading with wmean does not modify the weights map.
+        """
+        nside_coverage = 32
+        nside_map = 1024
+
+        pixels = hpg.query_circle(nside_map, 100.0, 10.0, 2.0, nest=True)
+
+        rng = np.random.default_rng(12345)
+        sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        sparse_map[pixels] = rng.uniform(size=pixels.size)
+        weights = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        weights[pixels] = rng.uniform(0.5, 1.5, size=pixels.size)
+
+        weights_sparse_map_orig = weights._sparse_map.copy()
+
+        sparse_map.degrade(256, reduction='wmean', weights=weights)
+
+        testing.assert_array_equal(weights._sparse_map, weights_sparse_map_orig)
+        testing.assert_array_equal(weights.valid_pixels, pixels)
+
+    def test_degrade_chunked(self):
+        """
+        Test that degrading in small chunks gives the same answer.
+        """
+        nside_coverage = 16
+        nside_map = 512
+
+        rng = np.random.default_rng(12345)
+
+        # Make two regions, set out of order.
+        pix1 = hpg.query_circle(nside_map, 200.0, 30.0, 5.0, nest=True)
+        pix0 = hpg.query_circle(nside_map, 20.0, -30.0, 4.0, nest=True)
+
+        maps = {}
+        maps['float32'] = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float32)
+        maps['int32'] = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.int32)
+        maps['bool'] = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_)
+        for m in maps.values():
+            for pix in [pix1, pix0]:
+                if m.dtype == np.bool_:
+                    m[pix] = True
+                else:
+                    m[pix] = rng.uniform(1, 100, size=pix.size).astype(m.dtype)
+
+        dtype = [('a', 'f4'), ('b', 'i4')]
+        maps['recarray'] = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype, primary='a')
+        for pix in [pix1, pix0]:
+            vals = np.zeros(pix.size, dtype=dtype)
+            vals['a'] = rng.uniform(size=pix.size)
+            vals['b'] = rng.integers(1, 100, size=pix.size)
+            maps['recarray'][pix] = vals
+
+        maps['wide'] = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, WIDE_MASK,
+                                                           wide_mask_maxbits=16)
+        maps['wide'].set_bits_pix(pix1, [2])
+        maps['wide'].set_bits_pix(pix0, [12])
+
+        # Clear some pixels so that the coarse pixels are partially covered.
+        for name, m in maps.items():
+            if name == 'wide':
+                m.clear_bits_pix(pix1[::5], [2])
+            else:
+                m[pix1[::5]] = None
+
+        weights = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        for pix in [pix1, pix0]:
+            weights[pix] = rng.uniform(0.5, 1.5, size=pix.size)
+        weights[pix1[::5]] = None
+
+        tests = [
+            ('float32', 'mean'), ('float32', 'median'), ('float32', 'wmean'),
+            ('int32', 'mean'), ('int32', 'sum'), ('int32', 'or'),
+            ('bool', 'mean'),
+            ('recarray', 'mean'), ('recarray', 'wmean'),
+            ('wide', 'or'), ('wide', 'and'),
+        ]
+
+        default_chunk_size = healsparse.HealSparseMap._degrade_chunk_size
+        for name, reduction in tests:
+            for nside_out in [256, 64, 16]:
+                with self.subTest(name=name, reduction=reduction, nside_out=nside_out):
+                    m = maps[name]
+                    w = weights if reduction == 'wmean' else None
+                    expected = m.degrade(nside_out, reduction=reduction, weights=w)
+                    # A chunk smaller than one output pixel is clamped to
+                    # a single output pixel.
+                    for chunk_size in [1000, 7]:
+                        try:
+                            healsparse.HealSparseMap._degrade_chunk_size = chunk_size
+                            degraded = m.degrade(nside_out, reduction=reduction, weights=w)
+                        finally:
+                            healsparse.HealSparseMap._degrade_chunk_size = default_chunk_size
+
+                        self.assertEqual(degraded.dtype, expected.dtype)
+                        testing.assert_array_equal(degraded._sparse_map, expected._sparse_map)
+                        testing.assert_array_equal(degraded.valid_pixels, expected.valid_pixels)
+
+    def test_degrade_wmean_bad_weights(self):
+        """
+        Test that wmean raises with weights that do not match the map.
+        """
+        nside_coverage = 32
+        nside_map = 1024
+
+        pix1 = hpg.query_circle(nside_map, 100.0, 10.0, 2.0, nest=True)
+        pix0 = hpg.query_circle(nside_map, 10.0, -10.0, 2.0, nest=True)
+
+        sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        sparse_map[pix1] = 1.0
+        sparse_map[pix0] = 1.0
+
+        # Matching weights work.
+        weights = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        weights[pix1] = 1.0
+        weights[pix0] = 1.0
+        sparse_map.degrade(256, reduction='wmean', weights=weights)
+
+        # Different valid pixels.
+        weights_bad = weights.copy()
+        weights_bad[pix1[0]] = None
+        self.assertRaises(ValueError, sparse_map.degrade, 256, reduction='wmean', weights=weights_bad)
+
+        # Same valid pixels, different memory layout.
+        weights_bad = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        weights_bad[pix0] = 1.0
+        weights_bad[pix1] = 1.0
+        self.assertRaises(ValueError, sparse_map.degrade, 256, reduction='wmean', weights=weights_bad)
+
+        # Different nside.
+        weights_bad = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map*2, np.float64)
+        self.assertRaises(ValueError, sparse_map.degrade, 256, reduction='wmean', weights=weights_bad)
+
 
 if __name__ == '__main__':
     unittest.main()
