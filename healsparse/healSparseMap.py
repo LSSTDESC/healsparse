@@ -20,6 +20,12 @@ class HealSparseMap(object):
 
     # Maximum number of input pixels to process at a time in degrade.
     _degrade_chunk_size = 2**22
+    # Maximum number of sparse map elements to process at a time when
+    # computing valid pixels.
+    _valid_pixels_chunk_size = 2**22
+    # Maximum number of valid pixels to keep from the first pass when
+    # computing valid pixels.
+    _valid_pixels_keep_size = 2**24
 
     def __init__(self, cov_map=None, cov_index_map=None, sparse_map=None, nside_sparse=None,
                  healpix_map=None, nside_coverage=None, primary=None, sentinel=None,
@@ -1293,18 +1299,149 @@ class HealSparseMap(object):
         -------
         valid_pixels : `np.ndarray`
         """
-        if self._is_rec_array:
-            valid_pixel_inds, = np.where(self._sparse_map[self._primary] != self._sentinel)
-        elif self._is_wide_mask:
-            valid_pixel_inds, = np.where(np.any(self._sparse_map != self._sentinel, axis=1))
-        elif self._is_bit_packed:
-            # This is dangerous because it expands into a full array first; this
-            # can blow up memory.
-            valid_pixel_inds, = np.where(np.asarray(self._sparse_map) != self._sentinel)
-        else:
-            valid_pixel_inds, = np.where(self._sparse_map != self._sentinel)
+        # First pass: count the valid pixels in each chunk so that the
+        # output may be allocated once.  We do not use the n_valid cache
+        # here because there are ways to modify a map without resetting it.
+        # The pixels from the first chunks are kept (up to a limit) so that
+        # sparsely populated maps only need a single pass.
+        counts = []
+        kept_pixels = []
+        n_kept = 0
+        for s, cov_pixels in self._iter_valid_chunks():
+            if self._is_bit_packed and not self._sentinel:
+                # Counting does not require unpacking the bits.
+                valid_mask = None
+                count = int(self._sparse_map[s].sum())
+            else:
+                valid_mask = self._valid_mask_slice(s)
+                count = int(np.count_nonzero(valid_mask))
+            counts.append(count)
+            if count > 0 and (n_kept + count) <= self._valid_pixels_keep_size:
+                kept_pixels.append(self._valid_pixels_slice(s, cov_pixels, valid_mask=valid_mask))
+                n_kept += count
+            else:
+                kept_pixels.append(None)
 
-        return valid_pixel_inds - self._cov_map[self._cov_map.cov_pixels_from_index(valid_pixel_inds)]
+        self._n_valid = int(np.sum(counts, dtype=np.int64))
+
+        valid_pixels = np.zeros(self._n_valid, dtype=np.int64)
+        if self._n_valid == 0:
+            return valid_pixels
+
+        # Second pass: fill the output, recomputing pixels that were not kept.
+        ctr = 0
+        for count, kept, (s, cov_pixels) in zip(counts, kept_pixels, self._iter_valid_chunks()):
+            if count == 0:
+                continue
+            if kept is None:
+                kept = self._valid_pixels_slice(s, cov_pixels)
+            valid_pixels[ctr: ctr + count] = kept
+            ctr += count
+
+        return valid_pixels
+
+    def _valid_pixels_slice(self, s, cov_pixels, valid_mask=None):
+        """
+        Get the valid pixels in a slice of the sparse map.
+
+        Parameters
+        ----------
+        s : `slice`
+            Slice of the sparse map, from `_iter_valid_chunks`.
+        cov_pixels : `np.ndarray`
+            Coverage pixels in the slice, from `_iter_valid_chunks`.
+        valid_mask : `np.ndarray`, optional
+            Pre-computed valid mask for the slice.
+
+        Returns
+        -------
+        valid_pixels : `np.ndarray`
+        """
+        nfine_per_cov = self._cov_map.nfine_per_cov
+
+        if valid_mask is None:
+            valid_mask = self._valid_mask_slice(s)
+        inds = np.flatnonzero(valid_mask)
+        # Convert from index in the chunk to pixel number.  Chunks either
+        # contain an integer number of coverage pixels, or are within
+        # a single coverage pixel.
+        block_offset = (s.start % nfine_per_cov) if len(cov_pixels) == 1 else 0
+        block = inds // nfine_per_cov
+
+        return cov_pixels[block]*nfine_per_cov + (inds - block*nfine_per_cov) + block_offset
+
+    def _iter_valid_chunks(self):
+        """
+        Iterate over chunks of the sparse map (excluding the overflow
+        coverage pixel), in memory order.
+
+        Yields
+        ------
+        s : `slice`
+            Slice of the sparse map.
+        cov_pixels : `np.ndarray`
+            Coverage pixels contained in the slice.
+        """
+        nfine_per_cov = self._cov_map.nfine_per_cov
+        block_to_cov_index = self._cov_map._block_to_cov_index
+        chunk_size = self._valid_pixels_chunk_size
+
+        if nfine_per_cov <= chunk_size:
+            # Each chunk is an integer number of coverage pixels.
+            blocks_per_chunk = chunk_size // nfine_per_cov
+            for block_start in range(0, len(block_to_cov_index), blocks_per_chunk):
+                cov_pixels = block_to_cov_index[block_start: block_start + blocks_per_chunk]
+                start = (block_start + 1)*nfine_per_cov
+                yield slice(start, start + len(cov_pixels)*nfine_per_cov), cov_pixels
+        else:
+            # Each chunk is within a single coverage pixel.
+            for block, cov_pix in enumerate(block_to_cov_index):
+                block_stop = (block + 2)*nfine_per_cov
+                for offset in range(0, nfine_per_cov, chunk_size):
+                    start = (block + 1)*nfine_per_cov + offset
+                    yield (slice(start, min(start + chunk_size, block_stop)),
+                           block_to_cov_index[block: block + 1])
+
+    def _valid_mask_slice(self, s):
+        """
+        Get a boolean mask of valid elements for a slice of the sparse map.
+
+        Parameters
+        ----------
+        s : `slice`
+            Slice of the sparse map.
+
+        Returns
+        -------
+        valid_mask : `np.ndarray`
+        """
+        if self._is_rec_array:
+            return (self._sparse_map[self._primary][s] != self._sentinel)
+        elif self._is_wide_mask:
+            return np.any(self._sparse_map[s, :] != self._sentinel, axis=1)
+        elif self._is_bit_packed:
+            return (np.asarray(self._sparse_map[s]) != self._sentinel)
+        else:
+            return (self._sparse_map[s] != self._sentinel)
+
+    def _count_valid_slice(self, s):
+        """
+        Count the number of valid elements in a slice of the sparse map.
+
+        Parameters
+        ----------
+        s : `slice`
+            Slice of the sparse map.
+
+        Returns
+        -------
+        n_valid : `int`
+        """
+        if self._is_bit_packed and not self._sentinel:
+            # This does not require unpacking the bits.
+            return int(self._sparse_map[s].sum())
+        else:
+            return int(np.count_nonzero(self._valid_mask_slice(s)))
 
     def valid_pixels_pos(self, lonlat=True, return_pixels=False):
         """
@@ -1347,17 +1484,13 @@ class HealSparseMap(object):
             # This has been cached.
             return self._n_valid
 
-        # This is more memory efficient to work with bits rather than
-        # integer indices.
-        if self._is_rec_array:
-            n_valid = np.sum(self._sparse_map[self._primary] != self._sentinel)
-        elif self._is_wide_mask:
-            n_valid = np.sum(np.any(self._sparse_map != self._sentinel, axis=1))
-        elif self._is_bit_packed:
+        if self._is_bit_packed:
             # TODO: This will need to be updated if we allow True sentinel.
             n_valid = self._sparse_map.sum()
         else:
-            n_valid = np.sum(self._sparse_map != self._sentinel)
+            # This is computed in chunks to limit the memory used by
+            # temporary arrays.
+            n_valid = sum(self._count_valid_slice(s) for s, _ in self._iter_valid_chunks())
 
         self._n_valid = n_valid
         return n_valid
@@ -1406,14 +1539,7 @@ class HealSparseMap(object):
                  self._cov_map.nfine_per_cov*cov_pix)
         s = slice(start, start + self._cov_map.nfine_per_cov)
 
-        if self._is_rec_array:
-            valid_pixel_inds, = np.where(self._sparse_map[self._primary][s] != self._sentinel)
-        elif self._is_wide_mask:
-            valid_pixel_inds, = np.where(np.any(self._sparse_map[s, :] != self._sentinel, axis=1))
-        elif self._is_bit_packed:
-            valid_pixel_inds, = np.where(np.asarray(self._sparse_map[s]) != self._sentinel)
-        else:
-            valid_pixel_inds, = np.where(self._sparse_map[s] != self._sentinel)
+        valid_pixel_inds = np.flatnonzero(self._valid_mask_slice(s))
 
         # We need to get the correct offsets for our valid pixel subset.
         return (valid_pixel_inds -
