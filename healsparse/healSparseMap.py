@@ -18,6 +18,9 @@ class HealSparseMap(object):
     Class to define a HealSparseMap
     """
 
+    # Maximum number of input pixels to process at a time in degrade.
+    _degrade_chunk_size = 2**22
+
     def __init__(self, cov_map=None, cov_index_map=None, sparse_map=None, nside_sparse=None,
                  healpix_map=None, nside_coverage=None, primary=None, sentinel=None,
                  nest=True, metadata=None, _is_view=False):
@@ -1456,12 +1459,13 @@ class HealSparseMap(object):
             raise ValueError('nside_out should be smaller than nside for the sparse_map.')
         # Count the number of filled pixels in the coverage mask
         npop_pix = np.count_nonzero(self.coverage_mask)
-        # We need the new bit_shifts and we have to build a new CovIndexMap
-        bit_shift = _compute_bitshift(self.nside_coverage, nside_out)
-        nfine_per_cov = 2**bit_shift
+        # Number of output pixels per coverage pixel.
+        nout_per_cov = 2**_compute_bitshift(self.nside_coverage, nside_out)
+        # Number of input pixels per output pixel.
+        nsub = 2**_compute_bitshift(nside_out, self._nside_sparse)
 
         # Check weights and add guards
-        weight_values = None
+        weight_sparse_map = None
         if weights is not None:
             if reduction != 'wmean':
                 warnings.warn('Weights only used with wmean reduction.  Ignoring weights.',
@@ -1472,35 +1476,32 @@ class HealSparseMap(object):
                     raise ValueError("weights must be a HealSparseMap.")
                 if weights.is_rec_array or weights.is_wide_mask_map or weights.is_integer_map:
                     raise ValueError("weights must be a floating-point map.")
+                # The weights must have the same memory layout as this map;
+                # the valid pixels are compared chunk-by-chunk below.
                 bad_map = ((weights.nside_sparse != self.nside_sparse) or
                            (weights.nside_coverage != self.nside_coverage) or
-                           (not np.array_equal(weights.valid_pixels, self.valid_pixels)))
+                           (len(weights._sparse_map) != len(self._sparse_map)) or
+                           (not np.array_equal(weights._cov_map[:], self._cov_map[:])))
                 if bad_map:
                     raise ValueError('weights dimensions must be the same as this map.')
 
-                weight_values = weights._sparse_map
-                # Set to zero weight those pixels that are not observed
-                # This is valid for all types of maps because they share the same valid_pixels.
-                weight_values[weight_values == weights._sentinel] = 0.0
-                weight_values = weight_values.reshape((npop_pix + 1,
-                                                       (nside_out//self.nside_coverage)**2, -1))
+                weight_sparse_map = weights._sparse_map
         elif reduction == 'wmean':
             raise ValueError('Must specify weights when using wmean reduction.')
         # At this point, the weight map has been checked and will only be used if
         # the reduction is set to wmean.
 
-        # Work with wide masks
+        # Set up the output type for each kind of map.
+        sparse_map_out = None
+        nout_total = (npop_pix + 1)*nout_per_cov
+
         if self._is_wide_mask:
             if reduction not in ['and', 'or']:
                 raise NotImplementedError('Cannot degrade a wide_mask map with this \
                 reduction operation, try and/or.')
-            else:
-                nbits = self._sparse_map.shape[1]
-                aux = self._sparse_map.reshape((npop_pix+1, (nside_out//self.nside_coverage)**2, -1, nbits))
-                sparse_map_out = reduce_array(aux, reduction=reduction, axis=2).reshape((-1, nbits))
-                sentinel_out = self._sentinel
-
-        # Work with RecArray (we have to change the resolution to all maps...)
+            nbits = self._sparse_map.shape[1]
+            sentinel_out = self._sentinel
+            mode = 'wide'
         elif self._is_rec_array:
             dtype = []
             sentinel_out = hpg.UNSEEN
@@ -1511,35 +1512,83 @@ class HealSparseMap(object):
                 else:
                     dtype.append((key, value[0]))
             # Allocate new map
-            sparse_map_out = np.zeros((npop_pix + 1)*nfine_per_cov, dtype=dtype)
-            for key, value in sparse_map_out.dtype.fields.items():
-                aux = self._sparse_map[key].astype(np.float64)
-                aux[self._sparse_map[self._primary] == self._sentinel] = np.nan
-                aux = aux.reshape((npop_pix + 1, (nside_out//self.nside_coverage)**2, -1))
-                # Perform the reduction operation (check utils.reduce_array)
-                aux = reduce_array(aux, reduction=reduction, weights=weight_values)
-                # Transform back to sentinel value
-                aux[np.isnan(aux)] = sentinel_out
-                sparse_map_out[key] = aux
-
-        # Work with int array and ndarray
+            sparse_map_out = np.zeros(nout_total, dtype=dtype)
+            mode = 'recarray'
         elif (issubclass(self._sparse_map.dtype.type, np.integer)) and (reduction in ['and', 'or']):
-            aux = self._sparse_map.reshape((npop_pix+1, (nside_out//self.nside_coverage)**2, -1))
-            sparse_map_out = reduce_array(aux, reduction=reduction)
             sentinel_out = self._sentinel
+            mode = 'bitwise'
         else:
             if issubclass(self._sparse_map.dtype.type, (np.integer, np.bool_)):
                 aux_dtype = np.float64
             else:
                 aux_dtype = self._sparse_map.dtype
             sentinel_out = hpg.UNSEEN
-            aux = self._sparse_map.astype(aux_dtype)
-            aux[self._sparse_map == self._sentinel] = np.nan
-            aux = aux.reshape((npop_pix + 1, (nside_out//self.nside_coverage)**2, -1))
-            aux = reduce_array(aux, reduction=reduction, weights=weight_values)
-            # NaN are converted to UNSEEN
-            aux[np.isnan(aux)] = sentinel_out
-            sparse_map_out = aux
+            mode = 'numeric'
+
+        # Each output pixel corresponds to a contiguous run of nsub input
+        # pixels, so we can process any contiguous run of output pixels
+        # independently.
+        nout_chunk = max(1, self._degrade_chunk_size // nsub)
+
+        for out_start in range(0, nout_total, nout_chunk):
+            out_stop = min(out_start + nout_chunk, nout_total)
+            n_out = out_stop - out_start
+            in_slice = slice(out_start*nsub, out_stop*nsub)
+
+            if weight_sparse_map is not None:
+                # Set to zero weight those pixels that are not observed.
+                # This is a copy so the weights map is not modified.
+                weight_values = weight_sparse_map[in_slice].copy()
+                weight_invalid = (weight_values == weights._sentinel)
+                if self._is_rec_array:
+                    self_invalid = (self._sparse_map[self._primary][in_slice] == self._sentinel)
+                else:
+                    self_invalid = (self._sparse_map[in_slice] == self._sentinel)
+                if not np.array_equal(weight_invalid, self_invalid):
+                    raise ValueError('weights dimensions must be the same as this map.')
+                weight_values[weight_invalid] = 0.0
+                weight_values = weight_values.reshape((1, n_out, nsub))
+            else:
+                weight_values = None
+
+            if mode == 'wide':
+                aux = self._sparse_map[in_slice, :].reshape((1, n_out, nsub, nbits))
+                chunk_out = reduce_array(aux, reduction=reduction, axis=2).reshape((-1, nbits))
+            elif mode == 'recarray':
+                # Work with RecArray (we have to change the resolution to all maps...)
+                bad = (self._sparse_map[self._primary][in_slice] == self._sentinel)
+                for key in sparse_map_out.dtype.names:
+                    aux = self._sparse_map[key][in_slice].astype(np.float64)
+                    aux[bad] = np.nan
+                    aux = aux.reshape((1, n_out, nsub))
+                    # Perform the reduction operation (check utils.reduce_array)
+                    aux = reduce_array(aux, reduction=reduction, weights=weight_values)
+                    # Transform back to sentinel value
+                    aux[np.isnan(aux)] = sentinel_out
+                    sparse_map_out[key][out_start: out_stop] = aux
+                continue
+            elif mode == 'bitwise':
+                aux = self._sparse_map[in_slice].reshape((1, n_out, nsub))
+                chunk_out = reduce_array(aux, reduction=reduction)
+            else:
+                chunk = self._sparse_map[in_slice]
+                aux = chunk.astype(aux_dtype)
+                aux[chunk == self._sentinel] = np.nan
+                aux = aux.reshape((1, n_out, nsub))
+                aux = reduce_array(aux, reduction=reduction, weights=weight_values)
+                # NaN are converted to UNSEEN
+                aux[np.isnan(aux)] = sentinel_out
+                chunk_out = aux
+
+            if sparse_map_out is None:
+                # The output datatype depends on the reduction (and weights),
+                # so we allocate based on the first chunk.
+                if mode == 'wide':
+                    sparse_map_out = np.zeros((nout_total, nbits), dtype=chunk_out.dtype)
+                else:
+                    sparse_map_out = np.zeros(nout_total, dtype=chunk_out.dtype)
+
+            sparse_map_out[out_start: out_stop] = chunk_out
 
         # The coverage index map is now offset, we have to build a new one
         # Note that we need to keep the same order of the coverage map
