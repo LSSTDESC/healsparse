@@ -1083,7 +1083,10 @@ class HealSparseMap(object):
     @property
     def is_integer_map(self):
         """
-        Check that the map is an integer map
+        Check that the map is an integer map.
+
+        Note that boolean maps (including bit-packed maps) are considered
+        integer maps; use ``dtype == np.bool_`` to distinguish them.
 
         Returns
         -------
@@ -1649,22 +1652,40 @@ class HealSparseMap(object):
                              nside_sparse=nside_out, primary=self._primary,
                              sentinel=self._sentinel)
 
-    def apply_mask(self, mask_map, mask_bits=None, mask_bit_arr=None, in_place=True):
+    def apply_mask(self, mask_map, mask_bits=None, mask_bit_arr=None, invert=False, in_place=True):
         """
-        Apply an integer mask to the map.  All pixels in the integer
-        mask that have any bits in mask_bits set will be zeroed in the
-        output map.  The default is that this operation will be done
-        in place, but it may be set to return a copy with a masked map.
+        Apply an integer or boolean mask to the map.
+
+        For an integer mask, all pixels in the mask that have any bits in
+        ``mask_bits`` set (or any positive value if ``mask_bits`` is None)
+        will be set to the sentinel value in the output map.
+
+        For a boolean mask (bit-packed or not), by default pixels where
+        the mask is `True` are kept, and pixels where the mask is `False`
+        are set to the sentinel value in the output map.  Note that this
+        means that all pixels outside the coverage of the boolean mask
+        will be cleared.  If ``invert`` is True, then pixels where the
+        mask is `True` are set to the sentinel value, and all other pixels
+        (including those outside the coverage of the boolean mask)
+        are kept.  In general, pixels outside the coverage of a mask are
+        treated as having the sentinel value of the mask.
 
         Parameters
         ----------
         mask_map : `HealSparseMap`
-           Integer mask to apply to the map.
+           Integer or boolean mask to apply to the map.  The nside of
+           the mask must be less than or equal to the nside of the map.
         mask_bits : `int`, optional
            Bits to be treated as bad in the mask_map.
-           Default is None (all non-zero pixels are masked)
+           Default is None (all positive pixels are masked).
+           Not allowed for boolean or wide masks.
         mask_bit_arr : `list` or `np.ndarray`, optional
            Array of bit values, used if mask_map is a wide_mask_map.
+        invert : `bool`, optional
+           Only for boolean masks: clear the pixels where the mask is
+           `True` instead of where it is `False`.  With the default
+           `False` sentinel, pixels outside the coverage of the mask are
+           not cleared.  Default is False.
         in_place : `bool`, optional
            Apply operation in place.  Default is True
 
@@ -1673,43 +1694,134 @@ class HealSparseMap(object):
         masked_map : `HealSparseMap`
            self if in_place is True, a new copy otherwise
         """
+        is_bool_mask = (mask_map.dtype == np.bool_)
 
-        # Check that the mask_map is an integer map (and not a recArray)
-        if not mask_map.is_integer_map:
-            raise RuntimeError("Can only apply a mask_map that is an integer map.")
+        if not is_bool_mask and not mask_map.is_integer_map:
+            raise RuntimeError("Can only apply a mask_map that is an integer or boolean map.")
+        if is_bool_mask and (mask_bits is not None or mask_bit_arr is not None):
+            raise RuntimeError("Cannot use mask_bits or mask_bit_arr with a boolean mask_map.")
+        if invert and not is_bool_mask:
+            raise RuntimeError("Can only use invert with a boolean mask_map.")
         if mask_bits is not None and mask_map.is_wide_mask_map:
             raise RuntimeError("Cannot use mask_bits with wide_mask_map.")
+        if mask_map.nside_sparse > self._nside_sparse:
+            raise ValueError("The nside of mask_map must be less than or equal to the nside "
+                             "of the map; please degrade the mask_map first.")
 
-        # operate on this map valid_pixels
-        valid_pixels = self.valid_pixels
-
-        if mask_bits is None:
-            if mask_map.is_wide_mask_map:
-                if mask_bit_arr is None:
-                    bad_pixels, = np.where(mask_map.get_values_pix(valid_pixels).sum(axis=1) > 0)
-                else:
-                    mask_values = mask_map.get_values_pix(valid_pixels)
-
-                    bit_value = _bitvals_to_packed_array(mask_bit_arr, mask_map._wide_mask_maxbits)
-                    bad_pixels, = np.where(np.any((mask_values & bit_value) > 0, axis=1))
-            else:
-                bad_pixels, = np.where(mask_map.get_values_pix(valid_pixels) > 0)
+        if mask_map.is_wide_mask_map and mask_bit_arr is not None:
+            bit_value = _bitvals_to_packed_array(mask_bit_arr, mask_map._wide_mask_maxbits)
         else:
-            bad_pixels, = np.where((mask_map.get_values_pix(valid_pixels) & mask_bits) > 0)
+            bit_value = None
+
+        def _bad_from_mask_values(values):
+            # Return a boolean array of pixels to be cleared, given an
+            # array of mask values.
+            if is_bool_mask:
+                if invert:
+                    return np.asarray(values)
+                else:
+                    return ~np.asarray(values)
+            elif mask_map.is_wide_mask_map:
+                if bit_value is None:
+                    return np.any(values > 0, axis=1)
+                else:
+                    return np.any((values & bit_value) > 0, axis=1)
+            elif mask_bits is None:
+                return values > 0
+            else:
+                return (values & mask_bits) > 0
+
+        # Determine if pixels outside the coverage of the mask are bad
+        # (e.g. a boolean mask with a False sentinel).
+        if mask_map.is_wide_mask_map:
+            sentinel_values = np.zeros((1, mask_map._wide_mask_width), dtype=mask_map.dtype)
+            sentinel_values[:] = mask_map._sentinel
+        else:
+            sentinel_values = np.asarray([mask_map._sentinel], dtype=mask_map.dtype)
+        uncovered_is_bad = bool(_bad_from_mask_values(sentinel_values)[0])
 
         if in_place:
             new_map = self
         else:
-            new_map = HealSparseMap(cov_map=self._cov_map.copy(),
-                                    sparse_map=self._sparse_map.copy(),
-                                    nside_sparse=self._nside_sparse,
-                                    primary=self._primary,
-                                    sentinel=self._sentinel)
+            new_map = self.__copy__()
 
-        new_value = new_map._sparse_map[0]
+        # Invalidate the n_valid cache.
+        new_map._n_valid = None
 
-        ipnest_cov = self._cov_map.cov_pixels(valid_pixels[bad_pixels])
-        new_map._sparse_map[valid_pixels[bad_pixels] + new_map._cov_map[ipnest_cov]] = new_value
+        sparse_map = new_map._sparse_map
+        new_value = sparse_map[0]
+
+        # Number of map pixels per mask pixel is 2**bit_shift_mask.
+        bit_shift_mask = _compute_bitshift(mask_map.nside_sparse, self._nside_sparse)
+        mask_cov_map = mask_map._cov_map
+        mask_cov_mask = mask_cov_map.coverage_mask
+        mask_sparse_map = mask_map._sparse_map
+
+        # The chunk size is a power of 2 (as is nfine_per_cov), so the
+        # chunks will always be aligned with the coverage pixels.
+        nfine_per_cov = self._cov_map.nfine_per_cov
+        chunk_size = min(nfine_per_cov, 2**22)
+
+        cov_pixels, = np.where(self._cov_map.coverage_mask)
+
+        for cov_pix in cov_pixels:
+            block_start = nfine_per_cov*cov_pix
+            index_offset = self._cov_map[cov_pix]
+
+            for pix_start in range(block_start, block_start + nfine_per_cov, chunk_size):
+                pix_stop = pix_start + chunk_size
+
+                # These are the mask pixels that overlap this chunk.
+                mask_pix_start = pix_start >> bit_shift_mask
+                mask_pix_stop = ((pix_stop - 1) >> bit_shift_mask) + 1
+
+                mask_cov_start = mask_pix_start >> mask_cov_map.bit_shift
+                mask_cov_stop = ((mask_pix_stop - 1) >> mask_cov_map.bit_shift) + 1
+
+                if not np.any(mask_cov_mask[mask_cov_start: mask_cov_stop]):
+                    # Mask has no coverage here.
+                    bad = uncovered_is_bad
+                else:
+                    if mask_cov_stop == mask_cov_start + 1:
+                        # This chunk is within one mask coverage pixel and
+                        # is contiguous in the mask sparse map.
+                        mask_index_start = mask_pix_start + mask_cov_map[mask_cov_start]
+                        mask_slice = slice(mask_index_start,
+                                           mask_index_start + mask_pix_stop - mask_pix_start)
+                        if mask_map.is_wide_mask_map:
+                            mask_values = mask_sparse_map[mask_slice, :]
+                        else:
+                            mask_values = mask_sparse_map[mask_slice]
+                    else:
+                        # This chunk spans multiple mask coverage pixels.
+                        mask_values = mask_map.get_values_pix(
+                            np.arange(mask_pix_start, mask_pix_stop),
+                        )
+
+                    bad = _bad_from_mask_values(mask_values)
+
+                    if bad.size == 1:
+                        # The full chunk is in one mask pixel.
+                        bad = bool(bad[0])
+                    elif bit_shift_mask > 0:
+                        # Each mask pixel covers multiple map pixels; because
+                        # the chunk is aligned and larger than a mask pixel
+                        # this is an exact expansion.
+                        bad = np.repeat(bad, 2**bit_shift_mask)
+
+                index_slice = slice(pix_start + index_offset, pix_stop + index_offset)
+
+                if isinstance(bad, bool):
+                    if bad:
+                        sparse_map[index_slice] = new_value
+                elif new_map._is_bit_packed:
+                    if np.any(bad):
+                        # The bit-packed sentinel is always False.
+                        sparse_map[index_slice] = np.asarray(sparse_map[index_slice]) & ~bad
+                else:
+                    # This is a view into the sparse map, and will be set
+                    # in place.
+                    sparse_map[index_slice][bad] = new_value
 
         return new_map
 
