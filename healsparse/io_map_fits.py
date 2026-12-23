@@ -7,6 +7,9 @@ from .utils import is_integer_value, _compute_bitshift, reduce_array, _reduce_bi
 from .healSparseCoverage import HealSparseCoverage
 from .packedBoolArray import _PackedBoolArray
 
+# Number of map pixels to process at a time when writing a MOC.
+MOC_CHUNK_SIZE = 2**22
+
 
 def _read_map_fits(healsparse_class, filename, nside_coverage=None, pixels=None, header=False,
                    degrade_nside=None, weightfile=None, reduction='mean'):
@@ -640,6 +643,73 @@ def _write_map_fits(hsp_map, filename, clobber=False, nocompress=False):
         _write_filename(filename, c_hdr, s_hdr, hsp_map._cov_map[:], hsp_map._sparse_map)
 
 
+def _compute_moc_uniq(hsp_map):
+    """
+    Compute the multi-order (UNIQ) pixels that cover the valid pixels of a map.
+
+    Parameters
+    ----------
+    hsp_map : `healsparse.HealSparseMap`
+        HealSparseMap with valid pixels to convert.
+
+    Returns
+    -------
+    uniq : `np.ndarray`
+        Sorted array of UNIQ pixels.
+    moc_order : `int`
+        Maximum order of the UNIQ pixels; for an empty map this is the order
+        of the map.
+    """
+    max_order = int(np.round(np.log2(hsp_map.nside_sparse)))
+    min_order = int(np.round(np.log2(hsp_map.nside_coverage)))
+
+    nfine_per_cov = hsp_map._cov_map.nfine_per_cov
+    block_to_cov_index = hsp_map._cov_map._block_to_cov_index
+    blocks_per_chunk = max(1, MOC_CHUNK_SIZE // nfine_per_cov)
+
+    uniq_arrays = []
+    moc_order = -1
+
+    # Each chunk is an integer number of coverage pixels, which are contiguous
+    # in the sparse map (but not necessarily in healpix order).
+    for block_start in range(0, len(block_to_cov_index), blocks_per_chunk):
+        cov_pixels = block_to_cov_index[block_start: block_start + blocks_per_chunk]
+        start = (block_start + 1)*nfine_per_cov
+
+        # We start with the valid pixels at the full resolution and then work
+        # up through the orders, tracking which pixels are fully covered.
+        full = hsp_map._valid_mask_slice(slice(start, start + len(cov_pixels)*nfine_per_cov))
+
+        for order in range(max_order, min_order - 1, -1):
+            full_next = None
+            if order > min_order:
+                # Each set of 4 consecutive pixels has the same parent.  These
+                # 4 booleans can be checked and cleared as a single integer.
+                full_by_parent = full.view(np.uint32)
+                full_next = (full_by_parent == 0x01010101)
+                # These will be replaced by their parent.
+                full_by_parent[full_next] = 0
+
+            inds = np.flatnonzero(full)
+            if inds.size > 0:
+                # Convert from the index in the chunk to the pixel number.
+                shift = 2*(order - min_order)
+                offsets = np.left_shift(cov_pixels.astype(np.int64) - np.arange(len(cov_pixels)), shift)
+                uniq_arrays.append(4*(4**order) + inds + offsets[np.right_shift(inds, shift)])
+                moc_order = max(moc_order, order)
+
+            if full_next is None or not np.any(full_next):
+                # There are no more fully covered pixels, we're done.
+                break
+            full = full_next
+
+    if len(uniq_arrays) == 0:
+        # An empty map has no pixels, so use the resolution of the map.
+        return np.zeros(0, dtype=np.int64), max_order
+
+    return np.sort(np.concatenate(uniq_arrays)), moc_order
+
+
 def _write_moc_fits(hsp_map, filename, clobber=False):
     """
     Write the valid pixels of a HealSparseMap to a multi-order component (MOC)
@@ -656,40 +726,11 @@ def _write_moc_fits(hsp_map, filename, clobber=False):
     """
     import astropy.io.fits as fits
 
-    max_order = int(np.round(np.log2(hsp_map.nside_sparse)))
-    min_uniq_order = int(np.round(np.log2(hsp_map.nside_coverage)))
-
-    pixels = hsp_map.valid_pixels
-
-    uniq = 4*(4**max_order) + pixels
-
-    # Loop over orders, and look for pixels with full coverage.
-    for uniq_order in range(max_order - 1, min_uniq_order - 1, -1):
-        pix_shift = np.right_shift(pixels, 2*(max_order - uniq_order))
-        # The valid pixels are grouped by coverage pixel, and sorted within
-        # each one.  Therefore each pixel at uniq_order is a contiguous run,
-        # and the length of the run is its number of valid pixels.  These are
-        # compared exactly so that no holes are filled.
-        edges = np.concatenate(([0], np.flatnonzero(np.diff(pix_shift)) + 1, [pixels.size]))
-        counts = np.diff(edges)
-        # Check if any of the pixels at uniq_order have full coverage.
-        covered, = np.repeat(counts == 4**(max_order - uniq_order), counts).nonzero()
-        if covered.size == 0:
-            # No pixels at uniq_order are fully covered, we're done.
-            break
-        # Replace the UNIQ pixels that are fully covered
-        uniq[covered] = 4*(4**uniq_order) + pix_shift[covered]
-
-    # Remove duplicate pixels
-    uniq = np.unique(uniq)
+    uniq, moc_order = _compute_moc_uniq(hsp_map)
 
     # Output to fits
     tbl = np.zeros(uniq.size, dtype=[('UNIQ', 'i8')])
     tbl['UNIQ'][:] = uniq
-
-    order = np.log2(tbl['UNIQ']//4).astype(np.int32)//2
-    # An empty map has no pixels, so use the resolution of the map.
-    moc_order = np.max(order) if order.size > 0 else max_order
 
     hdu = fits.BinTableHDU(tbl)
     hdu.header['PIXTYPE'] = 'HEALPIX'
