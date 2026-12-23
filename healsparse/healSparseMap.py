@@ -27,6 +27,9 @@ class HealSparseMap(object):
     # computing valid pixels.
     _valid_pixels_keep_size = 2**24
 
+    # Number of pixels to look up or update at a time.
+    _pixel_chunk_size = 2**20
+
     def __init__(self, cov_map=None, cov_index_map=None, sparse_map=None, nside_sparse=None,
                  healpix_map=None, nside_coverage=None, primary=None, sentinel=None,
                  nest=True, metadata=None, _is_view=False):
@@ -551,7 +554,7 @@ class HealSparseMap(object):
         # When None is specified, we use the sentinel value.
         no_append = False
         if values is None or \
-           ((operation == "and") and (self.dtype == np.bool_) and (np.all(not values))):
+           ((operation == "and") and (self.dtype == np.bool_) and (not np.any(values))):
             if values is None and operation != 'replace':
                 raise ValueError("Can only use 'None' with 'replace' operation.")
 
@@ -658,65 +661,73 @@ class HealSparseMap(object):
         if not is_single_value and len(_values) != _pix.size:
             raise ValueError("Length of values must be same length as pixels (or length 1)")
 
+        # The pixels are processed in chunks so that the index arrays do not
+        # use a lot of memory.
+        _pix = _pix.ravel()
+        slices = [slice(start, start + self._pixel_chunk_size)
+                  for start in range(0, _pix.size, self._pixel_chunk_size)]
+
         if self._is_view:
             # Check that we are not setting new pixels
-            if np.any(self.get_values_pix(_pix) == self._sentinel):
-                raise RuntimeError("This API cannot be used to set new pixels in the map.")
+            for s in slices:
+                if np.any(self.get_values_pix(_pix[s]) == self._sentinel):
+                    raise RuntimeError("This API cannot be used to set new pixels in the map.")
 
-        # Compute the coverage pixels
-        ipnest_cov = self._cov_map.cov_pixels(_pix)
-
-        # Check which pixels are in the coverage map
+        # Check if any new coverage pixels are touched, and reserve memory for
+        # all of them at once (if necessary).
         cov_mask = self.coverage_mask
-        in_cov = cov_mask[ipnest_cov]
-        out_cov = ~cov_mask[ipnest_cov]
+        cov_touched = None
+        for s in slices:
+            ipnest_cov = self._cov_map.cov_pixels(_pix[s])
+            if not np.all(cov_mask[ipnest_cov]):
+                if cov_touched is None:
+                    cov_touched = np.zeros(cov_mask.size, dtype=np.bool_)
+                cov_touched[ipnest_cov] = True
 
-        # This little internal function is used by several modes below
-        # and it is much clearer to pull it out.
-        def _do_operation_on_sparse_map(operation, sparse_map, indices, values):
+        # If we are not appending, pixels outside the coverage are skipped.
+        check_coverage = (cov_touched is not None and no_append)
+        if cov_touched is not None and not no_append:
+            self._reserve_cov_pix(np.flatnonzero(cov_touched & ~cov_mask))
+
+        def _get_indices(s):
+            # Get the sparse map indices and values for a slice of the pixels.
+            pix_chunk = _pix[s]
+            ipnest_cov = self._cov_map.cov_pixels(pix_chunk)
+            values_chunk = _values[0] if is_single_value else _values[s]
+            if check_coverage:
+                in_cov = cov_mask[ipnest_cov]
+                pix_chunk = pix_chunk[in_cov]
+                ipnest_cov = ipnest_cov[in_cov]
+                if not is_single_value:
+                    values_chunk = values_chunk[in_cov]
+            return pix_chunk + self._cov_map[ipnest_cov], values_chunk
+
+        if operation == "add" and self._sentinel != 0:
+            # Reset uncovered pixels to 0.  This must be done for all of the
+            # pixels before adding, in case there are repeated pixels.
+            for s in slices:
+                indices, _ = _get_indices(s)
+                self._sparse_map[indices[self._sparse_map[indices] == self._sentinel]] = 0
+
+        for s in slices:
+            indices, values_chunk = _get_indices(s)
+
             if operation == "replace":
-                sparse_map[indices] = values
+                self._sparse_map[indices] = values_chunk
             elif operation == "add":
-                # Put in a check to reset uncovered pixels to 0
-                if self._sentinel != 0:
-                    sparse_map[indices[sparse_map[indices] == self._sentinel]] = 0
-                np.add.at(sparse_map, indices, values)
+                np.add.at(self._sparse_map, indices, values_chunk)
             elif operation == "or":
                 if self._is_bit_packed:
-                    sparse_map[indices] |= values
+                    # Only True values can change the map.
+                    self._sparse_map[indices[np.broadcast_to(values_chunk, indices.shape)]] = True
                 else:
-                    np.bitwise_or.at(sparse_map, indices, values)
+                    np.bitwise_or.at(self._sparse_map, indices, values_chunk)
             elif operation == "and":
                 if self._is_bit_packed:
-                    sparse_map[indices] &= values
+                    # Only False values can change the map.
+                    self._sparse_map[indices[~np.broadcast_to(values_chunk, indices.shape)]] = False
                 else:
-                    np.bitwise_and.at(sparse_map, indices, values)
-
-        # Replace values for those pixels in the coverage map
-        _indices = _pix[in_cov] + self._cov_map[ipnest_cov[in_cov]]
-        if is_single_value:
-            _do_operation_on_sparse_map(operation, self._sparse_map, _indices, _values[0])
-        else:
-            _do_operation_on_sparse_map(operation, self._sparse_map, _indices, _values[in_cov])
-
-        # Update the coverage map for the rest of the pixels (if necessary)
-        if out_cov.sum() > 0 and not no_append:
-            # New version to minimize data copying
-
-            # Faster trick for getting unique values
-            new_cov_temp = np.zeros(cov_mask.size, dtype=np.int8)
-            new_cov_temp[ipnest_cov[out_cov]] = 1
-            new_cov_pix, = np.where(new_cov_temp > 0)
-
-            # Reserve the memory here
-            oldsize = len(self._sparse_map)
-            self._reserve_cov_pix(new_cov_pix)
-
-            _indices = _pix[out_cov] + self._cov_map[ipnest_cov[out_cov]] - oldsize
-            if is_single_value:
-                _do_operation_on_sparse_map(operation, self._sparse_map[oldsize:], _indices, _values[0])
-            else:
-                _do_operation_on_sparse_map(operation, self._sparse_map[oldsize:], _indices, _values[out_cov])
+                    np.bitwise_and.at(self._sparse_map, indices, values_chunk)
 
     def _update_values_pixel_ranges(self, pixel_ranges, value, operation, no_append):
         """
@@ -880,14 +891,30 @@ class HealSparseMap(object):
             else:
                 return np.asarray([], dtype=self.dtype)
 
+        if nside is not None and nside < self._nside_sparse:
+            raise ValueError("nside must be higher resolution than the sparse map.")
+
+        if isinstance(pixels, np.ndarray) and pixels.size > self._pixel_chunk_size:
+            # Process the pixels in chunks so that the index arrays do not
+            # use a lot of memory.
+            _pixels = pixels.ravel()
+            shape = (_pixels.size, )
+            shape_out = pixels.shape
+            if self._is_wide_mask and not valid_mask:
+                shape += (self._wide_mask_width, )
+                shape_out += (self._wide_mask_width, )
+            values = np.empty(shape, dtype=np.bool_ if valid_mask else self._sparse_map.dtype)
+            for start in range(0, _pixels.size, self._pixel_chunk_size):
+                s = slice(start, start + self._pixel_chunk_size)
+                values[s] = self.get_values_pix(_pixels[s], nest=nest, valid_mask=valid_mask, nside=nside)
+            return values.reshape(shape_out)
+
         if not nest:
             _pix = hpg.ring_to_nest(self._nside_sparse, pixels)
         else:
             _pix = pixels
 
         if nside is not None:
-            if nside < self._nside_sparse:
-                raise ValueError("nside must be higher resolution than the sparse map.")
             # Convert pixels to sparse map resolution
             bit_shift = _compute_bitshift(self._nside_sparse, nside)
             _pix = np.right_shift(_pix, np.abs(bit_shift))

@@ -9,6 +9,8 @@ PIXEL_RANGE_THRESHOLD = 100_000
 # Maximum number of wide mask columns to check one at a time; above this
 # it is faster to check them all together.
 WIDE_MASK_COLUMN_THRESHOLD = 8
+# Number of pixels to check for duplicates at a time.
+DUPLICATES_CHUNK_SIZE = 2**20
 
 
 def reduce_array(x, reduction='mean', axis=2, weights=None):
@@ -228,8 +230,10 @@ def has_duplicates(pixels):
         return True
     # The following is faster than np.unique()
     seen = np.zeros(span, dtype=np.bool_)
-    seen[pixels - mn] = True
-    return seen.sum() < len(pixels)
+    # This is done in chunks to conserve memory.
+    for start in range(0, len(pixels), DUPLICATES_CHUNK_SIZE):
+        seen[pixels[start: start + DUPLICATES_CHUNK_SIZE] - mn] = True
+    return np.count_nonzero(seen) < len(pixels)
 
 
 def fast_unique(pixels):
