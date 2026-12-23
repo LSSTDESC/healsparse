@@ -1,4 +1,5 @@
 import unittest
+import unittest.mock
 import numpy.testing as testing
 import numpy as np
 import hpgeom as hpg
@@ -1276,6 +1277,186 @@ class OperationsTestCase(unittest.TestCase):
 
         self.assertFalse(sparse_map1 == sparse_map3)
         self.assertTrue(sparse_map1 != sparse_map3)
+
+    def test_max_negative(self):
+        """
+        Test max_union and max_intersection with negative values.
+        """
+        nside_coverage = 32
+        nside_map = 64
+
+        for dtype in [np.float32, np.float64, np.int16, np.int64]:
+            with self.subTest(dtype=dtype.__name__):
+                map1 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype)
+                map2 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype)
+                # Pixels 0, 1 are only in map1; pixels 5, 6 are only in map2.
+                map1[np.arange(0, 5)] = np.array([-5, 3, -5, -1, -7], dtype=dtype)
+                map2[np.arange(2, 7)] = np.array([-2, -4, 6, -8, 9], dtype=dtype)
+
+                max_union = healsparse.max_union([map1, map2])
+                self.assertEqual(max_union.dtype, np.dtype(dtype))
+                testing.assert_array_equal(max_union.valid_pixels, np.arange(7))
+                testing.assert_array_equal(max_union[np.arange(7)], [-5, 3, -2, -1, 6, -8, 9])
+
+                max_intersection = healsparse.max_intersection([map1, map2])
+                self.assertEqual(max_intersection.dtype, np.dtype(dtype))
+                testing.assert_array_equal(max_intersection.valid_pixels, np.arange(2, 5))
+                testing.assert_array_equal(max_intersection[np.arange(2, 5)], [-2, -1, 6])
+
+    def test_min_max_dtype(self):
+        """
+        Test that the min and max operations do not change the datatype.
+        """
+        nside_coverage = 32
+        nside_map = 128
+
+        operations = [
+            (healsparse.min_union, np.minimum, True),
+            (healsparse.min_intersection, np.minimum, False),
+            (healsparse.max_union, np.maximum, True),
+            (healsparse.max_intersection, np.maximum, False),
+        ]
+
+        # Pixels 0-4 are in map1, pixels 2-6 are in map2.
+        pixels1 = np.arange(0, 5)
+        pixels2 = np.arange(2, 7)
+
+        for dtype in [np.int16, np.int32, np.int64, np.uint8, np.uint64, np.float32, np.float64]:
+            if np.issubdtype(dtype, np.integer):
+                # Check large values; these cannot be represented by a
+                # float64 for 64-bit integers.
+                large = np.iinfo(dtype).max
+                sentinel = 0
+            else:
+                # Check values larger than -UNSEEN.
+                large = dtype(1e35)
+                sentinel = hpg.UNSEEN
+            values1 = np.array([large, 3, large, 1, 7], dtype=dtype)
+            values2 = np.array([large - dtype(1), 4, 6, large, 9], dtype=dtype)
+
+            map1 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype, sentinel=sentinel)
+            map2 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype, sentinel=sentinel)
+            map1[pixels1] = values1
+            map2[pixels2] = values2
+
+            for operation, func, union in operations:
+                with self.subTest(dtype=dtype.__name__, operation=operation.__name__):
+                    expected = np.concatenate([values1[:2], func(values1[2:], values2[:3]), values2[3:]])
+                    pixels = np.arange(7)
+                    if not union:
+                        expected, pixels = expected[2: 5], pixels[2: 5]
+
+                    combined = operation([map1, map2])
+                    self.assertEqual(combined.dtype, np.dtype(dtype))
+                    testing.assert_array_equal(combined.valid_pixels, pixels)
+                    testing.assert_array_equal(combined[pixels], expected)
+
+        for bit_packed in [False, True]:
+            map1 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                       bit_packed=bit_packed)
+            map2 = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                       bit_packed=bit_packed)
+            map1[pixels1] = True
+            map2[pixels2] = True
+
+            for operation, _, union in operations:
+                with self.subTest(bit_packed=bit_packed, operation=operation.__name__):
+                    combined = operation([map1, map2])
+                    self.assertEqual(combined.dtype, np.dtype(np.bool_))
+                    testing.assert_array_equal(combined.valid_pixels,
+                                               np.arange(7) if union else np.arange(2, 5))
+
+    def test_operations_chunked(self):
+        """
+        Test union/intersection operations against a full-sky brute-force
+        computation, for different map types and chunk sizes.
+        """
+        nside_coverage = 8
+        nside_map = 64
+
+        rng = np.random.default_rng(12345)
+
+        all_pixels = np.arange(hpg.nside_to_npixel(nside_map))
+
+        # These maps partially overlap, and each has coverage pixels that
+        # are not in the other maps.
+        pixel_lists = []
+        for ra in [50.0, 60.0, 45.0]:
+            pixels = hpg.query_circle(nside_map, ra, 5.0, 15.0, nest=True)
+            pixels = pixels[rng.uniform(size=pixels.size) < 0.9]
+            # Put the coverage pixels out of order in memory.
+            pixel_lists.append([pixels[pixels.size//2:], pixels[: pixels.size//2]])
+
+        map_kwargs = {
+            'float32': {'dtype': np.float32},
+            'int32': {'dtype': np.int32},
+            'bool': {'dtype': np.bool_},
+            'bit_packed': {'dtype': np.bool_, 'bit_packed': True},
+            'wide': {'dtype': healsparse.WIDE_MASK, 'wide_mask_maxbits': 20},
+        }
+
+        tests = [
+            ('float32', healsparse.sum_union, np.add, True),
+            ('float32', healsparse.sum_intersection, np.add, False),
+            ('float32', healsparse.product_union, np.multiply, True),
+            ('float32', healsparse.min_intersection, np.fmin, False),
+            ('float32', healsparse.divide_intersection, np.divide, False),
+            ('int32', healsparse.sum_union, np.add, True),
+            ('int32', healsparse.or_union, np.bitwise_or, True),
+            ('int32', healsparse.and_intersection, np.bitwise_and, False),
+            ('bool', healsparse.sum_union, np.add, True),
+            ('bit_packed', healsparse.sum_union, np.add, True),
+            ('bit_packed', healsparse.sum_intersection, np.add, False),
+            ('wide', healsparse.or_union, np.bitwise_or, True),
+            ('wide', healsparse.or_intersection, np.bitwise_or, False),
+        ]
+
+        for name, operation, func, union in tests:
+            maps = []
+            for pixel_list in pixel_lists:
+                m = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, **map_kwargs[name])
+                for pixels in pixel_list:
+                    if name == 'wide':
+                        m.set_bits_pix(pixels, [2])
+                        m.set_bits_pix(pixels[::3], [17])
+                    elif m.dtype == np.bool_:
+                        m[pixels] = True
+                    else:
+                        m[pixels] = rng.uniform(1, 100, size=pixels.size).astype(m.dtype)
+                maps.append(m)
+
+            # Compute the expected values from the full sky.
+            valid = [m.get_values_pix(all_pixels, valid_mask=True) for m in maps]
+            values = [m.get_values_pix(all_pixels) for m in maps]
+            if m.dtype == np.bool_:
+                values = [value.astype(np.int64) for value in values]
+            elif operation is healsparse.divide_intersection:
+                values = [value.astype(np.float64) for value in values]
+
+            if union:
+                good = np.any(valid, axis=0)
+            else:
+                good = np.all(valid, axis=0)
+            self.assertGreater(good.sum(), 0)
+
+            expected = np.zeros_like(values[0])
+            touched = np.zeros(all_pixels.size, dtype=np.bool_)
+            for value, use in zip(values, valid):
+                first = use & ~touched
+                expected[first] = value[first]
+                again = use & touched
+                expected[again] = func(expected[again], value[again])
+                touched |= use
+
+            # The coverage pixels have 64 pixels; these are all of the
+            # coverage pixels at once, a few at a time, and one at a time.
+            for chunk_size in [2**18, 200, 1]:
+                with self.subTest(name=name, operation=operation.__name__, chunk_size=chunk_size):
+                    with unittest.mock.patch('healsparse.operations._OPERATION_CHUNK_SIZE', chunk_size):
+                        combined = operation(maps)
+
+                    testing.assert_array_equal(combined.valid_pixels, all_pixels[good])
+                    testing.assert_array_equal(combined.get_values_pix(all_pixels[good]), expected[good])
 
 
 if __name__ == '__main__':
