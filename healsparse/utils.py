@@ -14,6 +14,9 @@ PIXEL_RANGE_THRESHOLD_BIT_PACKED = 3_000
 WIDE_MASK_COLUMN_THRESHOLD = 8
 # Number of pixels to check for duplicates at a time.
 DUPLICATES_CHUNK_SIZE = 2**20
+# Maximum size of each group (in bytes) for which sorting is faster than
+# np.nanmedian.
+MEDIAN_SORT_THRESHOLD = 4096
 
 
 def reduce_array(x, reduction='mean', axis=2, weights=None):
@@ -43,7 +46,7 @@ def reduce_array(x, reduction='mean', axis=2, weights=None):
         if reduction == 'mean':
             ret = np.nanmean(x, axis=axis).ravel()
         elif reduction == 'median':
-            ret = np.nanmedian(x, axis=axis).ravel()
+            ret = _nanmedian(x, axis).ravel()
         elif reduction == 'std':
             ret = np.nanstd(x, axis=axis).ravel()
         elif reduction == 'max':
@@ -77,6 +80,53 @@ def reduce_array(x, reduction='mean', axis=2, weights=None):
             ret[np.all(np.isnan(x), axis=axis).ravel()] = np.nan
 
     return ret
+
+
+def _nanmedian(x, axis):
+    """
+    Compute the median along an axis, ignoring nans.
+
+    This is equivalent to np.nanmedian, but is much faster when there are
+    many short groups of values.  Long groups use np.nanmedian directly.
+
+    Parameters
+    ----------
+    x : `np.ndarray`
+        Input array.
+    axis : `int`
+        Axis to compute the median over.
+
+    Returns
+    -------
+    median : `np.ndarray`
+        Median values; nan if there are no valid values.
+    """
+    if not np.issubdtype(x.dtype, np.inexact):
+        x = x.astype(np.float64)
+
+    if x.shape[axis]*x.itemsize > MEDIAN_SORT_THRESHOLD:
+        return np.nanmedian(x, axis=axis)
+
+    # Sorting puts any nans at the end of each row.
+    x_sorted = np.sort(np.moveaxis(x, axis, -1), axis=-1)
+    n = x_sorted.shape[-1]
+
+    low = x_sorted[..., (n - 1) // 2]
+    high = x_sorted[..., n // 2]
+    # The two middle values are the same if there are an odd number.
+    median = np.where(low == high, low, (low + high) / 2)
+
+    # The middle has to be recomputed for any rows that contain nans.
+    has_nan = np.isnan(x_sorted[..., -1])
+    if np.any(has_nan):
+        rows = x_sorted[has_nan]
+        n_valid = n - np.count_nonzero(np.isnan(rows), axis=-1)
+        # Rows with no valid values will use the first value, which is nan.
+        low = np.take_along_axis(rows, np.maximum(n_valid - 1, 0)[:, np.newaxis] // 2, axis=-1)[:, 0]
+        high = np.take_along_axis(rows, n_valid[:, np.newaxis] // 2, axis=-1)[:, 0]
+        median[has_nan] = np.where(low == high, low, (low + high) / 2)
+
+    return median
 
 
 def _reduce_bitwise(x, reduction, sentinel):

@@ -8,6 +8,7 @@ import os
 import shutil
 import pytest
 import healsparse
+from healsparse.utils import reduce_array
 from healsparse import WIDE_MASK
 
 try:
@@ -835,6 +836,34 @@ class DegradeMapTestCase(unittest.TestCase):
 
         testing.assert_array_equal(weights._sparse_map, weights_sparse_map_orig)
         testing.assert_array_equal(weights.valid_pixels, pixels)
+
+    def test_nanmedian(self):
+        """Test that the fast median matches np.nanmedian."""
+        rng = np.random.default_rng(12345)
+
+        for dtype in [np.float32, np.float64, np.int32]:
+            # These are on both sides of the threshold for sorting.
+            for nsub in [1, 2, 3, 4, 5, 16, 64, 512, 1024, 1025]:
+                for nan_fraction in [0.0, 0.1, 0.9, 1.0]:
+                    with self.subTest(dtype=dtype, nsub=nsub, nan_fraction=nan_fraction):
+                        x = rng.normal(scale=10.0, size=(1, 50, nsub)).astype(dtype)
+                        if dtype != np.int32:
+                            x[rng.random(size=x.shape) < 0.05] = np.inf
+                            x[rng.random(size=x.shape) < 0.05] = -np.inf
+                            x[rng.random(size=x.shape) < nan_fraction] = np.nan
+                            # Ensure we have full and empty groups.
+                            x[0, 0, :] = 1.5
+                            x[0, 1, :] = np.nan
+                        x_orig = x.copy()
+
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('ignore')
+                            expected = np.nanmedian(x, axis=2)
+                        median = reduce_array(x, reduction='median')
+
+                        testing.assert_array_equal(median, expected.ravel())
+                        self.assertEqual(median.dtype, expected.dtype)
+                        testing.assert_array_equal(x, x_orig)
 
     def test_degrade_chunked(self):
         """
