@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 import numpy.testing as testing
 import numpy as np
 import hpgeom as hpg
@@ -132,6 +133,73 @@ class InterpolateMapTestCase(unittest.TestCase):
             interp_hp = hp.get_interp_val(hpmap, ra, dec, lonlat=True, nest=True)
 
             testing.assert_array_almost_equal(interp_hsp, interp_hp)
+
+    def test_interpolate_map_chunks(self):
+        """
+        Test interpolate_pos with different chunk sizes and missing pixels.
+        """
+        nside_coverage = 8
+        nside_map = 64
+        npix = hpg.nside_to_npixel(nside_map)
+
+        rng = np.random.default_rng(12345)
+        pixels = np.flatnonzero(rng.random(size=npix) < 0.8)
+        ra = rng.uniform(low=0.0, high=360.0, size=1000)
+        dec = rng.uniform(low=-90.0, high=90.0, size=1000)
+
+        neighbors, weights = hpg.get_interpolation_weights(nside_map, ra, dec, lonlat=True)
+
+        for dtype, sentinel in [(np.float32, None), (np.float64, 0.0), (np.int32, None), (np.int16, -1)]:
+            sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype,
+                                                             sentinel=sentinel)
+            full_map = np.full(npix, np.nan)
+            full_map[pixels] = rng.integers(1, 100, size=pixels.size)
+            sparse_map[pixels] = full_map[pixels].astype(dtype)
+
+            values = full_map[neighbors]
+            valid = np.isfinite(values)
+            expected_partial = np.full(ra.size, hpg.UNSEEN)
+            for i in np.flatnonzero(valid.any(axis=1)):
+                expected_partial[i] = np.average(values[i, valid[i]], weights=weights[i, valid[i]])
+            expected = np.where(valid.all(axis=1), expected_partial, hpg.UNSEEN)
+            # Make sure we have some of each.
+            self.assertGreater(np.sum(expected == hpg.UNSEEN), 0)
+            self.assertGreater(np.sum(expected != hpg.UNSEEN), 0)
+
+            for chunk_size in [2**20, 128, 1]:
+                with self.subTest(dtype=dtype, sentinel=sentinel, chunk_size=chunk_size), \
+                     mock.patch.object(healsparse.HealSparseMap, '_pixel_chunk_size', chunk_size):
+                    testing.assert_allclose(sparse_map.interpolate_pos(ra, dec), expected)
+                    testing.assert_allclose(sparse_map.interpolate_pos(ra, dec, allow_partial=True),
+                                            expected_partial)
+                    testing.assert_allclose(
+                        sparse_map.interpolate_pos(np.deg2rad(90.0 - dec), np.deg2rad(ra), lonlat=False),
+                        expected,
+                    )
+
+    def test_interpolate_map_shapes(self):
+        """
+        Test interpolate_pos with scalars and empty arrays.
+        """
+        sparse_map = healsparse.HealSparseMap.make_empty(8, 64, np.float64)
+        npix = hpg.nside_to_npixel(64)
+        sparse_map[0: npix] = np.arange(npix, dtype=np.float64)
+
+        ra = np.linspace(10.0, 50.0, 20)
+
+        for chunk_size in [2**20, 8]:
+            with self.subTest(chunk_size=chunk_size), \
+                 mock.patch.object(healsparse.HealSparseMap, '_pixel_chunk_size', chunk_size):
+                testing.assert_array_equal(sparse_map.interpolate_pos(ra, 10.0),
+                                           sparse_map.interpolate_pos(ra, np.full(20, 10.0)))
+                testing.assert_array_equal(sparse_map.interpolate_pos(10.0, ra),
+                                           sparse_map.interpolate_pos(np.full(20, 10.0), ra))
+
+                values = sparse_map.interpolate_pos([], [])
+                self.assertEqual(values.shape, (0, ))
+                self.assertEqual(values.dtype, np.float64)
+
+                self.assertRaises(ValueError, sparse_map.interpolate_pos, ra, ra[: 5])
 
     def test_interpolate_map_wide_mask(self):
         """

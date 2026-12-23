@@ -2188,30 +2188,63 @@ class HealSparseMap(object):
         elif isinstance(self._sentinel, bool):
             raise NotImplementedError("Interpolation does not run on a boolean map.")
 
-        interp_pix, interp_wgt = hpg.get_interpolation_weights(
-            self.nside_sparse,
-            np.atleast_1d(ra_or_theta),
-            np.atleast_1d(dec_or_phi),
-            lonlat=lonlat,
-        )
+        a, b = np.broadcast_arrays(np.atleast_1d(ra_or_theta), np.atleast_1d(dec_or_phi))
+
+        values = np.zeros(len(a), dtype=np.float64)
+
+        # There are 4 neighbor pixels to look up for each position.
+        chunk_size = max(1, self._pixel_chunk_size // 4)
+        for start in range(0, len(a), chunk_size):
+            s = slice(start, start + chunk_size)
+            values[s] = self._interpolate_pos_chunk(a[s], b[s], lonlat, allow_partial)
+
+        return values
+
+    def _interpolate_pos_chunk(self, a, b, lonlat, allow_partial):
+        """
+        Interpolate the map for one chunk of positions.
+
+        Parameters
+        ----------
+        a, b : `np.ndarray`
+            Positions; see `interpolate_pos`.
+        lonlat : `bool`
+            Are the positions longitude/latitude?
+        allow_partial : `bool`
+            Ignore neighbors that are not valid?
+
+        Returns
+        -------
+        values : `np.ndarray`
+        """
+        def _sum_neighbors(x):
+            # This is faster than np.sum() along a short axis.
+            return x[:, 0] + x[:, 1] + x[:, 2] + x[:, 3]
+
+        interp_pix, interp_wgt = hpg.get_interpolation_weights(self.nside_sparse, a, b, lonlat=lonlat)
         aux = self.get_values_pix(interp_pix)
         out_of_bounds = (aux == self._sentinel)
-        aux = aux.astype(np.float64)
-        aux[out_of_bounds] = np.nan
-
-        if not allow_partial:
-            # Any pixel that has an out-of-bounds neighbor will be set to UNSEEN.
-            values = np.nansum(aux * interp_wgt, axis=1) / np.sum(interp_wgt, axis=1)
-            values[~np.all(~out_of_bounds, axis=1)] = hpg.UNSEEN
-        else:
+        if allow_partial:
             # Use only the neighbor pixels that are valid.
-            interp_wgt[out_of_bounds] = np.nan
-            wgt_sum = np.nansum(interp_wgt, axis=1)
-            values = np.nansum(aux * interp_wgt, axis=1)
-            all_bad = (wgt_sum == 0.0)
-            values[~all_bad] /= wgt_sum[~all_bad]
+            interp_wgt[out_of_bounds] = 0.0
+
+        weighted = aux.astype(np.float64)
+        weighted *= interp_wgt
+        # Any nans in the map do not contribute to the sum.
+        weighted[out_of_bounds | np.isnan(weighted)] = 0.0
+
+        values = _sum_neighbors(weighted)
+        wgt_sum = _sum_neighbors(interp_wgt)
+
+        if allow_partial:
             # Any pixel that has all bad neighbors will be UNSEEN.
-            values[all_bad] = hpg.UNSEEN
+            bad = (wgt_sum == 0.0)
+        else:
+            # Any pixel that has an out-of-bounds neighbor will be set to UNSEEN.
+            bad = (out_of_bounds[:, 0] | out_of_bounds[:, 1] | out_of_bounds[:, 2] | out_of_bounds[:, 3])
+
+        np.divide(values, wgt_sum, out=values, where=~bad)
+        values[bad] = hpg.UNSEEN
 
         return values
 
