@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 import numpy.testing as testing
 import numpy as np
 import hpgeom as hpg
@@ -93,6 +94,63 @@ class UpdateValuesPixelRangesTestCase(unittest.TestCase):
         self.assertEqual(m1.n_valid, 0)
 
         healsparse.healSparseMap.PIXEL_RANGE_THRESHOLD = orig_threshold
+
+    def test_update_values_pixel_ranges_empty_range(self):
+        """Test that empty ranges do not add coverage pixels."""
+        nside_coverage = 32
+        nside_map = 256
+
+        # One empty range is in the middle of a coverage pixel, and the
+        # other is on a boundary.
+        pixel_ranges = np.array([[100, 200], [500_010, 500_010], [640, 640]])
+
+        for threshold in [0, 100_000]:
+            for bit_packed in [False, True]:
+                with self.subTest(threshold=threshold, bit_packed=bit_packed), \
+                     mock.patch.object(healsparse.healSparseMap, 'PIXEL_RANGE_THRESHOLD', threshold):
+                    m = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                            bit_packed=bit_packed)
+                    m[pixel_ranges] = True
+
+                    testing.assert_array_equal(m.valid_pixels, np.arange(100, 200))
+                    testing.assert_array_equal(m.coverage_mask.nonzero()[0], [1, 2, 3])
+
+                    m[pixel_ranges[1:]] = None
+                    self.assertEqual(m.n_valid, 100)
+
+    def test_update_values_pixel_ranges_bit_packed(self):
+        """Test many overlapping ranges with bit-packed maps."""
+        nside_coverage = 8
+        nside_map = 64
+        npix = hpg.nside_to_npixel(nside_map)
+
+        rng = np.random.default_rng(12345)
+
+        for threshold in [0, 100_000]:
+            with self.subTest(threshold=threshold), \
+                 mock.patch.object(healsparse.healSparseMap, 'PIXEL_RANGE_THRESHOLD', threshold), \
+                 mock.patch.object(healsparse.healSparseMap, 'PIXEL_RANGE_THRESHOLD_BIT_PACKED', threshold):
+                m = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_, bit_packed=True)
+                truth = np.zeros(npix, dtype=np.bool_)
+
+                for operation, value in [('replace', True), ('replace', False), ('or', True), ('or', False),
+                                         ('and', True), ('and', False), ('replace', None)]:
+                    # Use ranges within a byte up to multiple coverage pixels.
+                    starts = rng.integers(0, npix, size=40)
+                    lengths = rng.choice([0, 1, 3, 8, 9, 50, 140, 500], size=40)
+                    pixel_ranges = np.stack([starts, np.minimum(starts + lengths, npix)], axis=1)
+
+                    m.update_values_pix(pixel_ranges, value, operation=operation)
+                    for start, stop in pixel_ranges:
+                        if operation == 'or':
+                            truth[start: stop] |= value
+                        elif operation == 'and':
+                            truth[start: stop] &= value
+                        else:
+                            truth[start: stop] = bool(value)
+
+                    testing.assert_array_equal(m[np.arange(npix)], truth)
+                    self.assertEqual(m.n_valid, truth.sum())
 
     def test_update_values_pixel_ranges_or(self):
         nside_coverage = 32

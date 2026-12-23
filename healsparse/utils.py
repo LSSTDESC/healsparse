@@ -5,7 +5,10 @@ import numbers
 
 WIDE_NBIT = 8
 WIDE_MASK = np.uint8
+# Minimum number of pixels for which to update pixel ranges directly instead of
+# expanding them into pixels; this is much faster for bit-packed maps.
 PIXEL_RANGE_THRESHOLD = 100_000
+PIXEL_RANGE_THRESHOLD_BIT_PACKED = 3_000
 # Maximum number of wide mask columns to check one at a time; above this
 # it is faster to check them all together.
 WIDE_MASK_COLUMN_THRESHOLD = 8

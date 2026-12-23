@@ -4,7 +4,7 @@ import numbers
 
 from .healSparseCoverage import HealSparseCoverage
 from .utils import reduce_array, _reduce_bitwise, check_sentinel, _bitvals_to_packed_array
-from .utils import WIDE_NBIT, WIDE_MASK, PIXEL_RANGE_THRESHOLD
+from .utils import WIDE_NBIT, WIDE_MASK, PIXEL_RANGE_THRESHOLD, PIXEL_RANGE_THRESHOLD_BIT_PACKED
 from .utils import is_integer_value, _compute_bitshift, _n_valid_per_pix
 from .utils import has_duplicates, fast_unique, complement_pixel_ranges, _wide_mask_any
 from .io_map import _read_map, _write_map, _write_moc
@@ -649,8 +649,11 @@ class HealSparseMap(object):
 
             # At the risk of premature optimization, we only call the special function
             # if the number of pixels is above some threshold.
+            threshold = PIXEL_RANGE_THRESHOLD
+            if self._is_bit_packed:
+                threshold = min(threshold, PIXEL_RANGE_THRESHOLD_BIT_PACKED)
             pixels_to_set = np.sum(_pixels[:, 1] - _pixels[:, 0])
-            if pixels_to_set > PIXEL_RANGE_THRESHOLD:
+            if pixels_to_set > threshold:
                 return self._update_values_pixel_ranges(_pixels, _values[0], operation, no_append)
             else:
                 _pix = hpg.pixel_ranges_to_pixels(_pixels)
@@ -750,6 +753,11 @@ class HealSparseMap(object):
         """
         shift = self._cov_map.bit_shift
 
+        # Empty ranges should not add any coverage pixels.
+        pixel_ranges = pixel_ranges[pixel_ranges[:, 1] > pixel_ranges[:, 0]]
+        if len(pixel_ranges) == 0:
+            return
+
         # Split every range at coverage-block boundaries so each segment
         # lies within exactly one coverage pixel.
         start, stop = pixel_ranges[:, 0], pixel_ranges[:, 1]
@@ -774,6 +782,14 @@ class HealSparseMap(object):
         offset = self._cov_map[cov]
         sparse_start = seg_start + offset
         sparse_stop = seg_stop + offset
+
+        if self._is_bit_packed:
+            # All of the supported operations with a single boolean value
+            # will either set that value or do nothing.
+            if (operation == "or" and not value) or (operation == "and" and value):
+                return
+            self._sparse_map.set_ranges(sparse_start, sparse_stop, value)
+            return
 
         for a, b in zip(sparse_start, sparse_stop):
             # Segments never overlap, so plain slicing is safe.

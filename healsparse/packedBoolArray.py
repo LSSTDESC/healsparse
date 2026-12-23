@@ -3,6 +3,10 @@ import numbers
 
 from .utils import is_integer_value
 
+# When setting ranges, runs of full bytes that are longer than this are set
+# one at a time with slices; shorter runs are set together.
+RANGE_BYTES_THRESHOLD = 16
+
 
 class _PackedBoolArray:
     """Bit-packed map to be used as a healsparse sparse_map.
@@ -671,6 +675,68 @@ class _PackedBoolArray:
             _locs // 8,
             ~(1 << (_locs % 8).astype(np.uint8)),
         )
+
+    def set_ranges(self, starts, stops, value):
+        """
+        Set ranges of the array to a single value.
+
+        This is much faster than setting many individual slices.  The ranges
+        may overlap.
+
+        Parameters
+        ----------
+        starts : `np.ndarray`
+            Integer array of (inclusive) range starts.
+        stops : `np.ndarray`
+            Integer array of (exclusive) range stops.
+        value : `bool`
+            Value to set.
+        """
+        use = (stops > starts)
+        _starts = starts[use] + self._start_index
+        # These are inclusive.
+        _lasts = stops[use] + self._start_index - 1
+
+        if len(_starts) == 0:
+            return
+
+        if _starts.min() < self._start_index or _lasts.max() >= self._stop_index:
+            raise IndexError("Ranges are out of bounds.")
+
+        first_byte = _starts // 8
+        last_byte = _lasts // 8
+
+        # Bit masks for the first and last byte in each range.
+        first_mask = np.left_shift(0xFF, _starts % 8).astype(np.uint8)
+        last_mask = np.right_shift(0xFF, 7 - _lasts % 8).astype(np.uint8)
+
+        # If the range is within a single byte we need both constraints.
+        single = (first_byte == last_byte)
+        first_mask[single] &= last_mask[single]
+
+        inds = np.concatenate((first_byte, last_byte[~single]))
+        masks = np.concatenate((first_mask, last_mask[~single]))
+        if value:
+            np.bitwise_or.at(self._data, inds, masks)
+        else:
+            np.bitwise_and.at(self._data, inds, ~masks)
+
+        # Set the full bytes between the first and last.
+        byte_value = self._uint8_truefalse[bool(value)]
+        middle_start = first_byte + 1
+        n_middle = last_byte - middle_start
+
+        is_long = (n_middle > RANGE_BYTES_THRESHOLD)
+        for start, stop in zip(middle_start[is_long].tolist(), last_byte[is_long].tolist()):
+            self._data[start: stop] = byte_value
+
+        is_short = (n_middle > 0) & ~is_long
+        n_short = n_middle[is_short]
+        if len(n_short) > 0:
+            # Expand each of the short runs into byte indices.
+            offsets = np.cumsum(n_short) - n_short
+            inds = np.repeat(middle_start[is_short] - offsets, n_short) + np.arange(n_short.sum())
+            self._data[inds] = byte_value
 
     def _test_bits_at_locs(self, locs):
         if len(locs) == 0:

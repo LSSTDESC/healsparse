@@ -1382,6 +1382,36 @@ class HealSparseBitPackedTestCase(unittest.TestCase):
         testing.assert_array_equal(dg.valid_pixels, dg_bool.valid_pixels)
         testing.assert_array_almost_equal(dg[dg.valid_pixels], dg_bool[dg_bool.valid_pixels])
 
+    def test_set_ranges(self):
+        """Test setting many ranges, including with unaligned arrays."""
+        size = 1000
+        rng = np.random.default_rng(12345)
+
+        for start_index in [0, 3, 7]:
+            for value in [True, False]:
+                with self.subTest(start_index=start_index, value=value):
+                    arr = rng.random(size=size) > 0.5
+                    pba = _PackedBoolArray.from_boolean_array(arr, start_index=start_index)
+
+                    # These include runs of bytes on both sides of the threshold.
+                    starts = np.append(rng.integers(0, size, size=20), [0, 990])
+                    stops = np.append(np.minimum(starts[: 20] + rng.integers(0, 250, size=20), size),
+                                      [2, size])
+
+                    pba.set_ranges(starts, stops, value)
+                    for start, stop in zip(starts, stops):
+                        arr[start: stop] = value
+
+                    testing.assert_array_equal(np.asarray(pba), arr)
+
+                    # Empty ranges do nothing.
+                    pba.set_ranges(np.array([5, 8]), np.array([5, 8]), not value)
+                    testing.assert_array_equal(np.asarray(pba), arr)
+
+                    for start, stop in [(-1, 5), (5, size + 1)]:
+                        with self.assertRaises(IndexError):
+                            pba.set_ranges(np.array([start]), np.array([stop]), value)
+
     def test_bit_packed_degrade_reductions(self):
         """Test all reductions against the equivalent boolean map."""
         nside_coverage = 32
