@@ -6,7 +6,7 @@ from .healSparseCoverage import HealSparseCoverage
 from .utils import reduce_array, check_sentinel, _bitvals_to_packed_array
 from .utils import WIDE_NBIT, WIDE_MASK, PIXEL_RANGE_THRESHOLD
 from .utils import is_integer_value, _compute_bitshift, _n_valid_per_pix
-from .utils import has_duplicates, fast_unique, complement_pixel_ranges
+from .utils import has_duplicates, fast_unique, complement_pixel_ranges, _wide_mask_any
 from .io_map import _read_map, _write_map, _write_moc
 from .packedBoolArray import _PackedBoolArray
 from .geom import GeomBase
@@ -903,7 +903,7 @@ class HealSparseMap(object):
             if self._is_rec_array:
                 return (values[self._primary] != self._sentinel)
             elif self._is_wide_mask:
-                return (values > 0).sum(axis=1, dtype=np.bool_)
+                return _wide_mask_any(values)
             else:
                 return (values != self._sentinel)
         else:
@@ -962,7 +962,7 @@ class HealSparseMap(object):
         values = self.get_values_pix(np.atleast_1d(pixels), nest=nest)
 
         bit_value = _bitvals_to_packed_array(bits, self._wide_mask_maxbits)
-        return np.any((values & bit_value) > 0, axis=1)
+        return _wide_mask_any(values, bit_value=bit_value)
 
     @property
     def sentinel(self):
@@ -1415,7 +1415,7 @@ class HealSparseMap(object):
         if self._is_rec_array:
             return (self._sparse_map[self._primary][s] != self._sentinel)
         elif self._is_wide_mask:
-            return np.any(self._sparse_map[s, :] != self._sentinel, axis=1)
+            return _wide_mask_any(self._sparse_map[s, :], sentinel=self._sentinel)
         elif self._is_bit_packed:
             return (np.asarray(self._sparse_map[s]) != self._sentinel)
         else:
@@ -1978,10 +1978,7 @@ class HealSparseMap(object):
                 else:
                     return ~np.asarray(values)
             elif mask_map.is_wide_mask_map:
-                if bit_value is None:
-                    return np.any(values > 0, axis=1)
-                else:
-                    return np.any((values & bit_value) > 0, axis=1)
+                return _wide_mask_any(values, bit_value=bit_value)
             elif mask_bits is None:
                 return values > 0
             else:
@@ -2459,7 +2456,7 @@ class HealSparseMap(object):
             if self._is_rec_array:
                 bool_data = (self._sparse_map[self._primary][s] != self._sentinel)
             elif self._is_wide_mask:
-                bool_data = np.any(self._sparse_map[s] != self._sentinel, axis=1)
+                bool_data = _wide_mask_any(self._sparse_map[s], sentinel=self._sentinel)
             else:
                 bool_data = (self._sparse_map[s] != self._sentinel)
 
@@ -2975,7 +2972,7 @@ class HealSparseMap(object):
                 raise NotImplementedError("Can only use an integer constant with the %s operation" % (name))
 
         if self._is_wide_mask:
-            valid_sparse_pixels = (self._sparse_map != self._sentinel).sum(axis=1, dtype=np.bool_)
+            valid_sparse_pixels = _wide_mask_any(self._sparse_map, sentinel=self._sentinel)
 
             other_value = _bitvals_to_packed_array(other, self._wide_mask_maxbits)
         else:

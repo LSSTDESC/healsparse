@@ -6,6 +6,9 @@ import numbers
 WIDE_NBIT = 8
 WIDE_MASK = np.uint8
 PIXEL_RANGE_THRESHOLD = 100_000
+# Maximum number of wide mask columns to check one at a time; above this
+# it is faster to check them all together.
+WIDE_MASK_COLUMN_THRESHOLD = 8
 
 
 def reduce_array(x, reduction='mean', axis=2, weights=None):
@@ -278,6 +281,51 @@ def complement_pixel_ranges(pixel_ranges, lo, hi):
     return np.stack([starts[keep], ends[keep]], axis=1)
 
 
+def _wide_mask_any(values, sentinel=0, bit_value=None):
+    """
+    Check which pixels in an array of wide mask values have any bits set.
+
+    This is equivalent to ``np.any(values != sentinel, axis=1)`` or
+    ``np.any((values & bit_value) != 0, axis=1)``, but numpy reductions over
+    a short final axis are slow, so this works column-by-column when there
+    are only a few columns to check.
+
+    Parameters
+    ----------
+    values : `np.ndarray` (N, wide_mask_width)
+        Array of wide mask values.
+    sentinel : `int`, optional
+        Sentinel value.  Not used if bit_value is set.
+    bit_value : `np.ndarray` (wide_mask_width, ), optional
+        Packed array of bits to check.  If not set, compare to the sentinel.
+
+    Returns
+    -------
+    any_set : `np.ndarray` (N, )
+        Boolean array.
+    """
+    if bit_value is None:
+        columns = range(values.shape[1])
+    else:
+        # Only some of the columns may contain bits to check.
+        columns = np.flatnonzero(bit_value)
+
+    if len(columns) > WIDE_MASK_COLUMN_THRESHOLD:
+        if bit_value is None:
+            return np.any(values != sentinel, axis=1)
+        else:
+            return np.any((values & bit_value) != 0, axis=1)
+
+    any_set = np.zeros(values.shape[0], dtype=np.bool_)
+    for i in columns:
+        if bit_value is None:
+            any_set |= (values[:, i] != sentinel)
+        else:
+            any_set |= ((values[:, i] & bit_value[i]) != 0)
+
+    return any_set
+
+
 def _n_valid_per_pix(hspmap, nside, return_overflow):
     """
     Compute the number of valid pixels per pixel at (coarser) nside.
@@ -309,11 +357,9 @@ def _n_valid_per_pix(hspmap, nside, return_overflow):
     nfrac_per_cov = hspmap._cov_map.nfine_per_cov//nfine_per_nside
 
     if hspmap._is_wide_mask:
-        shape_new = ((npop_pix + 1)*nfrac_per_cov,
-                     nfine_per_nside,
-                     hspmap._wide_mask_width)
-        sp_map_t = hspmap._sparse_map.reshape(shape_new)
-        n_valid_arr = np.sum(np.any(sp_map_t != hspmap._sentinel, axis=2), axis=1)
+        shape_new = ((npop_pix + 1)*nfrac_per_cov, nfine_per_nside)
+        valid_mask = _wide_mask_any(hspmap._sparse_map, sentinel=hspmap._sentinel)
+        n_valid_arr = np.sum(valid_mask.reshape(shape_new), axis=1)
     elif hspmap._is_bit_packed:
         shape_new = ((npop_pix + 1)*nfrac_per_cov, nfine_per_nside)
         n_valid_arr = hspmap._sparse_map.sum(shape=shape_new, axis=1)

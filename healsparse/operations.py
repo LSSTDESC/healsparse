@@ -3,6 +3,7 @@ import numpy as np
 from .healSparseMap import HealSparseMap
 from .healSparseCoverage import HealSparseCoverage
 from .packedBoolArray import _PackedBoolArray
+from .utils import _wide_mask_any
 
 # Maximum number of pixels to process at a time when combining maps.
 _OPERATION_CHUNK_SIZE = 2**18
@@ -542,9 +543,7 @@ def _apply_operation(
             values = _get_coverage_pixel_values(m, cov_pix_chunk)
 
             if is_wide_mask:
-                valid = (values[:, 0] != m._sentinel)
-                for i in range(1, wide_mask_width):
-                    valid |= (values[:, i] != m._sentinel)
+                valid = _wide_mask_any(values, sentinel=m._sentinel)
             else:
                 valid = (values != m._sentinel)
 

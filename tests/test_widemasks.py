@@ -680,6 +680,55 @@ class WideMasksTestCase(unittest.TestCase):
             testing.assert_array_equal(masked_map[valid_pixels[still_good]][:, field],
                                        bitval)
 
+    def test_wide_mask_valid_widths(self):
+        """
+        Test valid pixels and bit checks for a range of wide mask widths.
+        """
+        nside_coverage = 32
+        nside_map = 128
+        nside_frac = 64
+        npix = hpg.nside_to_npixel(nside_map)
+        all_pixels = np.arange(npix)
+
+        # Include widths on both sides of the column threshold.
+        for n_col in [1, 2, 3, 8, 9, 13]:
+            n_bit = 8*n_col
+            with self.subTest(n_col=n_col):
+                rng = np.random.default_rng(12345)
+                # Each bit is set in different pixels.
+                bits_set = np.zeros((npix, n_bit), dtype=np.bool_)
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, WIDE_MASK,
+                                                                 wide_mask_maxbits=n_bit)
+                for bit in range(0, n_bit, 3):
+                    pixels = rng.choice(npix//4, size=200, replace=False)
+                    bits_set[pixels, bit] = True
+                    sparse_map.set_bits_pix(pixels, [bit])
+
+                valid = np.any(bits_set, axis=1)
+
+                testing.assert_array_equal(np.sort(sparse_map.valid_pixels), np.flatnonzero(valid))
+                self.assertEqual(sparse_map.n_valid, valid.sum())
+                testing.assert_array_equal(sparse_map.get_values_pix(all_pixels, valid_mask=True), valid)
+                testing.assert_array_equal(sparse_map.as_bit_packed_map()[all_pixels], valid)
+                testing.assert_array_almost_equal(sparse_map.fracdet_map(nside_frac)[:],
+                                                  valid.reshape((-1, 4)).mean(axis=1))
+
+                # Combining with a constant should only change valid pixels.
+                or_map = sparse_map | [n_bit - 1]
+                testing.assert_array_equal(or_map.check_bits_pix(all_pixels, [n_bit - 1]), valid)
+
+                float_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float32)
+                float_map[all_pixels] = np.ones(npix, dtype=np.float32)
+                masked_map = float_map.apply_mask(sparse_map, in_place=False)
+                testing.assert_array_equal(masked_map[all_pixels] == 1.0, ~valid)
+
+                # Check one bit, bits in the first and last columns, and all bits.
+                for bits in [[0], [0, n_bit - 1], list(range(n_bit))]:
+                    expected = np.any(bits_set[:, bits], axis=1)
+                    testing.assert_array_equal(sparse_map.check_bits_pix(all_pixels, bits), expected)
+                    masked_map = float_map.apply_mask(sparse_map, mask_bit_arr=bits, in_place=False)
+                    testing.assert_array_equal(masked_map[all_pixels] == 1.0, ~expected)
+
     def test_wide_mask_constoperations(self):
         """
         Test wide mask operations with constants
