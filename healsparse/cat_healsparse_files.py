@@ -6,7 +6,13 @@ import warnings
 from .healSparseMap import HealSparseMap
 from .healSparseCoverage import HealSparseCoverage
 from .fits_shim import HealSparseFits, use_rustfits
-from .utils import _compute_bitshift
+from .packedBoolArray import _PackedBoolArray
+from .utils import _compute_bitshift, _n_valid_per_pix, _wide_mask_any
+
+# Number of pixels in each batch of coverage pixels to read and write.
+CAT_CHUNK_SIZE = 2**20
+# Number of pixels to copy at a time.
+CAT_COPY_SIZE = 2**18
 
 
 def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
@@ -30,7 +36,8 @@ def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
         Output map with specific nside_coverage.  Default is nside_coverage
         of first map in file_list.
     or_overlap: `bool`, optional
-        If True compute the `or` overlap of two integer maps when concatenating.
+        If True compute the `or` overlap of integer maps (including boolean
+        and wide mask maps) when concatenating.
 
     """
     if os.path.isfile(outfile) and not clobber:
@@ -84,68 +91,39 @@ def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
         # Open up a streaming fits object to append to.
         fits_stream = HealSparseFits(outfile_temp, mode="rw")
 
-    # Work one coverage pixel at a time.
-    for cov_pix in cov_pixels:
-        # Which input files overlap this coverage pixel?
-        u_cov_pix, = np.nonzero(cov_mask_summary[:, cov_pix])
+    # Work on a batch of output coverage pixels at a time, so that each input
+    # file is opened as few times as possible.
+    n_per_batch = max(1, CAT_CHUNK_SIZE // cov_map.nfine_per_cov)
+    for start in range(0, len(cov_pixels), n_per_batch):
+        batch = cov_pixels[start: start + n_per_batch]
 
         if not in_memory:
             # We need a holder for the data to stream.
             sparse_map = HealSparseMap.make_empty_like(
                 sparse_map_stub,
-                cov_pixels=[cov_pix],
+                cov_pixels=batch,
             )
 
-        for index in u_cov_pix:
-            if nside_coverages[index] == nside_coverage_out:
-                # Straightforward: matched coverage.
-                in_map = HealSparseMap.read(file_list[index], pixels=[cov_pix])
+        # Which input files overlap these coverage pixels?
+        for index in np.flatnonzero(np.any(cov_mask_summary[:, batch], axis=1)):
+            file_pixels = batch[cov_mask_summary[index, batch]]
 
-                valid_pixels = in_map.valid_pixels
-            elif nside_coverages[index] < nside_coverage_out:
-                # Output coverage is finer, which means we just need to read
-                # the one coarse pixel.
-                in_map = HealSparseMap.read(
-                    file_list[index],
-                    pixels=np.right_shift([cov_pix], cov_bit_shifts[index]),
-                )
-                valid_pixels = in_map.valid_pixels
-                valid_pixels_cov = cov_map.cov_pixels(valid_pixels)
-                ok = (valid_pixels_cov == cov_pix)
-                if ok.sum() == 0:
-                    # No valid data here.
-                    continue
-                valid_pixels = valid_pixels[ok]
+            if nside_coverages[index] <= nside_coverage_out:
+                # The output coverage is matched or finer, so each output pixel
+                # is contained in one input pixel.
+                in_pixels = np.unique(np.right_shift(file_pixels, cov_bit_shifts[index]))
             else:
                 # Output coverage is coarser, which means we need to know
                 # the full range of coverage pixels to read.
-                in_map = HealSparseMap.read(
-                    file_list[index],
-                    pixels=(
-                        np.left_shift(cov_pix, cov_bit_shifts[index]) +
-                        np.arange(2**cov_bit_shifts[index], dtype=np.int32)
-                    ),
-                )
-                valid_pixels = in_map.valid_pixels
+                in_pixels = (
+                    np.left_shift(file_pixels, cov_bit_shifts[index])[:, np.newaxis] +
+                    np.arange(2**cov_bit_shifts[index], dtype=np.int64)
+                ).ravel()
 
-            if check_overlap:
-                if np.any(sparse_map[valid_pixels] != sparse_map.sentinel):
-                    if not sparse_map.is_integer_map or not or_overlap:
-                        raise RuntimeError(f"Map {file_list[index]} has pixels that were already set.")
-                    else:
-                        non_sentinel = sparse_map[valid_pixels] != sparse_map.sentinel
-                        # We need to separate between filled and not because if we choose
-                        # a non-zero sentinel, the or operation with the sentinel can give
-                        # strange results
-                        valid_filled = valid_pixels[non_sentinel]
-                        valid_empty = valid_pixels[~non_sentinel]
-                        sparse_map[valid_filled] = in_map[valid_filled] | sparse_map[valid_filled]
-                        if len(valid_empty) > 0:
-                            sparse_map[valid_empty] = in_map[valid_empty]
-                else:
-                    sparse_map[valid_pixels] = in_map[valid_pixels]
-            else:
-                sparse_map[valid_pixels] = in_map[valid_pixels]
+            in_map = HealSparseMap.read(file_list[index], pixels=in_pixels)
+
+            if not _merge_map(in_map, sparse_map, file_pixels, check_overlap, or_overlap):
+                raise RuntimeError(f"Map {file_list[index]} has pixels that were already set.")
 
         if not in_memory:
             # Stream coverage pixel data to disk.
@@ -158,6 +136,12 @@ def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
                 fits_stream.append_extension(
                     "SPARSE",
                     sparse_map._sparse_map.data_array[cov_map.nfine_per_cov // 8:],
+                )
+            elif sparse_map.dtype == np.bool_:
+                # Boolean maps are stored as int16 maps in fits files.
+                fits_stream.append_extension(
+                    "SPARSE",
+                    sparse_map._sparse_map[cov_map.nfine_per_cov:].astype(np.int16),
                 )
             else:
                 fits_stream.append_extension("SPARSE", sparse_map._sparse_map[cov_map.nfine_per_cov:])
@@ -173,6 +157,122 @@ def cat_healsparse_files(file_list, outfile, check_overlap=False, clobber=False,
             os.unlink(outfile)
 
         os.rename(outfile_temp, outfile)
+
+
+def _merge_map(in_map, out_map, cov_pixels, check_overlap, or_overlap):
+    """
+    Copy the valid pixels from one map into another.
+
+    Parameters
+    ----------
+    in_map : `HealSparseMap`
+        Map to copy from.
+    out_map : `HealSparseMap`
+        Map to copy to; this is modified in place.
+    cov_pixels : `np.ndarray`
+        Coverage pixels of out_map to copy.  These must be covered by both maps.
+    check_overlap : `bool`
+        Check if any of the pixels were already set?
+    or_overlap : `bool`
+        Compute the ``or`` of any pixels that were already set?
+
+    Returns
+    -------
+    success : `bool`
+        False if there are overlapping pixels which cannot be combined.
+    """
+    is_wide = out_map.is_wide_mask_map
+
+    if (in_map.dtype != out_map.dtype or in_map.is_wide_mask_map != is_wide or
+            (is_wide and in_map.wide_mask_width != out_map.wide_mask_width)):
+        raise ValueError("Data-type mismatch between maps to concatenate.")
+
+    in_cov_map = in_map._cov_map
+    out_cov_map = out_map._cov_map
+
+    # Split the sparse maps into rows which match the finer of the two coverage
+    # maps; each row is contiguous in both maps.
+    n_per_row = min(in_cov_map.nfine_per_cov, out_cov_map.nfine_per_cov)
+    if in_cov_map.nside_coverage <= out_cov_map.nside_coverage:
+        row_pixels = cov_pixels
+    else:
+        row_pixels = in_cov_map._block_to_cov_index
+
+    def _get_rows(sparse_map):
+        nfine_per_cov = sparse_map._cov_map.nfine_per_cov
+        n_sub = nfine_per_cov // n_per_row
+        pixels, sub_row = np.divmod(row_pixels, n_sub)
+        rows = (sparse_map._cov_map[pixels] + pixels*nfine_per_cov) // n_per_row + sub_row
+
+        if sparse_map.is_bit_packed_map:
+            data = sparse_map._sparse_map.data_array.reshape((-1, n_per_row // 8))
+        elif is_wide:
+            data = sparse_map._sparse_map.reshape((-1, n_per_row, sparse_map.wide_mask_width))
+        else:
+            data = sparse_map._sparse_map.reshape((-1, n_per_row))
+        return data, rows
+
+    def _unpack(sparse_map, values):
+        if not sparse_map.is_bit_packed_map:
+            return values
+        return np.asarray(_PackedBoolArray(data_buffer=values.ravel())).reshape((-1, n_per_row))
+
+    def _get_valid(sparse_map, values):
+        if sparse_map.is_rec_array:
+            return values[sparse_map.primary] != sparse_map.sentinel
+        elif is_wide:
+            valid = _wide_mask_any(values.reshape((-1, values.shape[-1])), sentinel=sparse_map.sentinel)
+            return valid.reshape(values.shape[: -1])
+        else:
+            return values != sparse_map.sentinel
+
+    in_data, in_rows = _get_rows(in_map)
+    out_data, out_rows = _get_rows(out_map)
+
+    both_packed = in_map.is_bit_packed_map and out_map.is_bit_packed_map
+
+    n_rows = max(1, CAT_COPY_SIZE // n_per_row)
+    for start in range(0, len(row_pixels), n_rows):
+        if n_rows == 1:
+            # Use slices to work on long rows in place.
+            in_select = slice(in_rows[start], in_rows[start] + 1)
+            out_select = slice(out_rows[start], out_rows[start] + 1)
+        else:
+            in_select = in_rows[start: start + n_rows]
+            out_select = out_rows[start: start + n_rows]
+
+        in_values = in_data[in_select]
+        out_values = out_data[out_select]
+
+        if both_packed:
+            # All valid pixels are True, so we do not need to unpack the bits.
+            if check_overlap and not or_overlap and np.any(in_values & out_values):
+                return False
+            out_data[out_select] = in_values | out_values
+            continue
+
+        in_values = _unpack(in_map, in_values)
+        out_values = _unpack(out_map, out_values)
+
+        to_copy = _get_valid(in_map, in_values)
+        if check_overlap:
+            overlap = to_copy & _get_valid(out_map, out_values)
+            if np.any(overlap):
+                if not or_overlap or not out_map.is_integer_map:
+                    return False
+                # Pixels that were not already set must be copied, because the
+                # sentinel may have bits set.
+                np.bitwise_or(in_values, out_values, out=out_values,
+                              where=overlap[..., np.newaxis] if is_wide else overlap)
+                to_copy &= ~overlap
+
+        np.copyto(out_values, in_values, where=to_copy[..., np.newaxis] if is_wide else to_copy)
+
+        if out_map.is_bit_packed_map:
+            out_values = np.packbits(out_values, axis=-1, bitorder="little")
+        out_data[out_select] = out_values
+
+    return True
 
 
 def _combine_coverage_maps(file_list, nside_coverage_out):
@@ -226,7 +326,7 @@ def _combine_coverage_maps(file_list, nside_coverage_out):
             if cov_map.nside_sparse != nside_sparse:
                 # This requirement cannot be relaxed
                 raise RuntimeError("Map %s has a different nside_sparse (%d)" %
-                                   (cov_map.nside_sparse))
+                                   (f, cov_map.nside_sparse))
 
         if cov_map.nside_coverage == nside_coverage_out:
             # Straight copy
@@ -238,17 +338,17 @@ def _combine_coverage_maps(file_list, nside_coverage_out):
             bit_shift_cov = _compute_bitshift(cov_map.nside_coverage, nside_coverage_out)
 
             # We need to know the full map coverage to know which of the fine pixel
-            # are actually covered.  So this necessitates reading in the map here,
-            # even though we will read it again later.  I don't know what will happen
-            # if you try to change the coverage resolution on a giant map.
-
-            m = HealSparseMap.read(f)
-            valid_pixels = m.valid_pixels
-
-            bit_shift = _compute_bitshift(nside_coverage_out, nside_sparse)
-            cov_mask_pixels_new = np.unique(np.right_shift(valid_pixels, bit_shift))
-
-            cov_mask_summary[i, cov_mask_pixels_new] = True
+            # are actually covered.  So this necessitates reading in the map here
+            # (in batches), even though we will read it again later.
+            cov_mask_pixels, = np.where(cov_map.coverage_mask)
+            n_per_batch = max(1, CAT_CHUNK_SIZE // cov_map.nfine_per_cov)
+            n_sub = 2**bit_shift_cov
+            for start in range(0, len(cov_mask_pixels), n_per_batch):
+                m = HealSparseMap.read(f, pixels=cov_mask_pixels[start: start + n_per_batch])
+                m_cov_pixels, _, n_valid = _n_valid_per_pix(m, nside_coverage_out, True)
+                # Skip the overflow coverage pixel.
+                row, sub_pixel = np.nonzero(n_valid.reshape((-1, n_sub))[1:, :])
+                cov_mask_summary[i, m_cov_pixels[row]*n_sub + sub_pixel] = True
         else:
             # cov_map.nside_coverage > nside_coverage_out
             # Output coverage is coarser
