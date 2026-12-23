@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 import numpy.testing as testing
 import numpy as np
 import hpgeom as hpg
@@ -173,6 +174,70 @@ class GenerateHealpixMapTestCase(unittest.TestCase):
         # Let's compare with the original downgraded
         healpix_map = hp.ud_grade(healpix_map, nside_out=nside_map2, order_in='NESTED', order_out='NESTED')
         testing.assert_almost_equal(healpix_map, hp_out)
+
+    def test_generate_healpix_map_chunks(self):
+        """
+        Test generating healpix maps for different types and chunk sizes.
+        """
+        nside_coverage = 4
+        nside_map = 32
+        npix = hpg.nside_to_npixel(nside_map)
+
+        rng = np.random.default_rng(12345)
+        # Set these separately so that the coverage pixels are out of order.
+        pixels1 = 8000 + rng.choice(1000, size=700, replace=False)
+        pixels2 = 100 + rng.choice(1000, size=700, replace=False)
+        ring_pixels = hpg.nest_to_ring(nside_map, np.arange(npix))
+
+        rec_dtype = [('a', 'f4'), ('b', 'i4')]
+        for mode in ['float32', 'float64', 'int16', 'bool', 'bit_packed', 'recarray']:
+            key = None
+            if mode == 'recarray':
+                key = 'b'
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, rec_dtype,
+                                                                 primary='a')
+            elif mode in ['bool', 'bit_packed']:
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                                 bit_packed=(mode == 'bit_packed'))
+            else:
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map,
+                                                                 np.dtype(mode).type)
+
+            expected = np.full(npix, hpg.UNSEEN)
+            for pixels in [pixels1, pixels2]:
+                values = rng.integers(1, 100, size=pixels.size)
+                if mode == 'recarray':
+                    rec_values = np.zeros(pixels.size, dtype=rec_dtype)
+                    rec_values['a'] = 1.0
+                    rec_values['b'] = values
+                    sparse_map[pixels] = rec_values
+                elif mode in ['bool', 'bit_packed']:
+                    values[:] = 1
+                    sparse_map[pixels] = True
+                else:
+                    sparse_map[pixels] = values.astype(mode)
+                expected[pixels] = values
+
+            if mode == 'recarray':
+                # Pixels are valid according to the primary key only.
+                sparse_map['a'][pixels1[: 10]] = np.full(10, sparse_map.sentinel, dtype=np.float32)
+                expected[pixels1[: 10]] = hpg.UNSEEN
+
+            expected_ring = np.zeros_like(expected)
+            expected_ring[ring_pixels] = expected
+
+            dtype = np.float32 if mode == 'float32' else np.float64
+            # There are 64 map pixels per coverage pixel.
+            for chunk_size in [2**20, 128, 50]:
+                with self.subTest(mode=mode, chunk_size=chunk_size), \
+                     mock.patch.object(healsparse.HealSparseMap, '_valid_pixels_chunk_size', chunk_size), \
+                     mock.patch.object(healsparse.HealSparseMap, '_pixel_chunk_size', chunk_size):
+                    hp_map = sparse_map.generate_healpix_map(key=key)
+                    self.assertEqual(hp_map.dtype, dtype)
+                    testing.assert_array_equal(hp_map, expected.astype(dtype))
+
+                    hp_map = sparse_map.generate_healpix_map(key=key, nest=False)
+                    testing.assert_array_equal(hp_map, expected_ring.astype(dtype))
 
 
 if __name__ == '__main__':

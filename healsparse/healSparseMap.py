@@ -1300,10 +1300,9 @@ class HealSparseMap(object):
             if key is None:
                 raise ValueError('key should be specified for HealSparseMaps including `recarray`')
             else:
-                # This is memory inefficient in that we are copying the memory
-                # to ensure that we get a unique healpix map.  To not get a copy,
-                # you can do map['column'][:]
-                single_map = self.get_single(key, copy=True)
+                # We only need a copy if we are degrading, so that pixels
+                # that are not valid are set to the sentinel.
+                single_map = self.get_single(key, copy=(nside < self._nside_sparse))
         elif self._is_wide_mask:
             raise NotImplementedError("Cannot make healpix map out of wide_mask")
         else:
@@ -1325,10 +1324,30 @@ class HealSparseMap(object):
         # Create an empty HEALPix map, filled with UNSEEN values
         hp_map = np.full(hpg.nside_to_npixel(nside), hpg.UNSEEN, dtype=dtypeOut)
 
-        valid_pixels = single_map.valid_pixels
-        if not nest:
-            valid_pixels = hpg.nest_to_ring(nside, valid_pixels)
-        hp_map[valid_pixels] = single_map.get_values_pix(valid_pixels, nest=nest)
+        nfine_per_cov = single_map._cov_map.nfine_per_cov
+
+        # Converting to ring uses several index arrays, so use smaller chunks.
+        chunk_size = self._valid_pixels_chunk_size if nest else self._pixel_chunk_size
+
+        for s, cov_pixels in single_map._iter_valid_chunks(chunk_size=chunk_size):
+            values = np.asarray(single_map._sparse_map[s])
+            valid_mask = single_map._valid_mask_slice(s)
+            if single_map._is_view:
+                # The valid pixels are also determined by the primary key.
+                valid_mask &= self._valid_mask_slice(s)
+
+            if not nest:
+                pixels = single_map._valid_pixels_slice(s, cov_pixels, valid_mask=valid_mask)
+                hp_map[hpg.nest_to_ring(nside, pixels)] = values[valid_mask]
+            elif len(cov_pixels) == 1:
+                # This may be part of a coverage pixel.
+                start = cov_pixels[0]*nfine_per_cov + (s.start % nfine_per_cov)
+                np.copyto(hp_map[start: start + len(values)], values, where=valid_mask)
+            else:
+                # Copy a set of full coverage pixels.
+                values = values.astype(dtypeOut)
+                values[~valid_mask] = hpg.UNSEEN
+                hp_map.reshape((-1, nfine_per_cov))[cov_pixels] = values.reshape((-1, nfine_per_cov))
 
         return hp_map
 
@@ -1412,10 +1431,15 @@ class HealSparseMap(object):
 
         return cov_pixels[block]*nfine_per_cov + (inds - block*nfine_per_cov) + block_offset
 
-    def _iter_valid_chunks(self):
+    def _iter_valid_chunks(self, chunk_size=None):
         """
         Iterate over chunks of the sparse map (excluding the overflow
         coverage pixel), in memory order.
+
+        Parameters
+        ----------
+        chunk_size : `int`, optional
+            Number of pixels per chunk.  Default is `_valid_pixels_chunk_size`.
 
         Yields
         ------
@@ -1426,7 +1450,8 @@ class HealSparseMap(object):
         """
         nfine_per_cov = self._cov_map.nfine_per_cov
         block_to_cov_index = self._cov_map._block_to_cov_index
-        chunk_size = self._valid_pixels_chunk_size
+        if chunk_size is None:
+            chunk_size = self._valid_pixels_chunk_size
 
         if nfine_per_cov <= chunk_size:
             # Each chunk is an integer number of coverage pixels.
