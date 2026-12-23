@@ -125,6 +125,26 @@ def _read_map_fits(healsparse_class, filename, nside_coverage=None, pixels=None,
         else:
             return healsparse_map
     elif 'PIXTYPE' in hdr and hdr['PIXTYPE'].rstrip() == 'HEALSPARSE':
+        if degrade_nside is not None and degrade_nside < HealSparseCoverage.read(filename).nside_coverage:
+            # The degrade-on-read code works with one coverage pixel at a time,
+            # so here we must read the map first and then degrade.
+            if weightfile is not None and reduction != 'wmean':
+                raise Warning('Weightfile specified but wmean reduction mode is not set.  '
+                              'Ignoring weightfile')
+
+            weights = None
+            if weightfile is not None:
+                weights = healsparse_class.read(weightfile, pixels=pixels)
+            healsparse_map = healsparse_class.read(filename, pixels=pixels)
+            healsparse_map = healsparse_map.degrade(degrade_nside, reduction=reduction, weights=weights)
+            # The metadata is not propagated when degrading.
+            healsparse_map.metadata = _strip_header_fits_keywords(hdr)
+
+            if header:
+                return (healsparse_map, hdr)
+            else:
+                return healsparse_map
+
         if degrade_nside is None:
             cov_map, sparse_map, nside_sparse, primary, sentinel = \
                 _read_healsparse_fits_file(filename, pixels=pixels)
@@ -405,6 +425,8 @@ def _read_healsparse_fits_file_and_degrade(filename, pixels, nside_out, reductio
         use_weightfile = True
     elif weightfile is not None:
         raise Warning('Weightfile specified but wmean reduction mode is not set.  Ignoring weightfile')
+    elif reduction == 'wmean':
+        raise ValueError('Must specify a weightfile when using wmean reduction.')
 
     nside_coverage = cov_map.nside_coverage
 
@@ -456,15 +478,18 @@ def _read_healsparse_fits_file_and_degrade(filename, pixels, nside_out, reductio
         # Check weight map
         if use_weightfile:
             wfits = HealSparseFits(weightfile)
-            s_hdr_weight = fits.read_ext_header('SPARSE')
-            dtype_weight = fits.get_ext_dtype('SPARSE')
+            s_hdr_weight = wfits.read_ext_header('SPARSE')
+            dtype_weight = wfits.get_ext_dtype('SPARSE')
             testval = np.zeros(1, dtype=dtype_weight)[0]
             if 'SENTINEL' in s_hdr_weight:
                 sentinel_weight = s_hdr_weight['SENTINEL']
             else:
                 sentinel_weight = hpg.UNSEEN
+            # The weights may be stored with a different shape from the map.
+            reshaped_weight = bool(s_hdr_weight.get('RESHAPED', False))
+            col_range_weight = [0, 1] if reshaped_weight else None
             if ((s_hdr_weight['NSIDE'] != nside_sparse or
-                 not fits.ext_is_image('SPARSE') or
+                 not wfits.ext_is_image('SPARSE') or
                  'WIDEMASK' in s_hdr_weight or
                  is_integer_value(testval))):
                 wfits.close()
@@ -532,10 +557,17 @@ def _read_healsparse_fits_file_and_degrade(filename, pixels, nside_out, reductio
             if use_weightfile:
                 row_range_weight = [cov_index_map_temp_weight[pix],
                                     (cov_index_map_temp_weight[pix] + cov_map.nfine_per_cov)]
-                weight_values = wfits.read_ext_data('SPARSE', row_range=row_range_weight, col_range=col_range)
-                if reshaped:
+                weight_values = wfits.read_ext_data('SPARSE', row_range=row_range_weight,
+                                                    col_range=col_range_weight)
+                if reshaped_weight:
                     weight_values.resize(weight_values.size)
-                weight_values[weight_values == sentinel_weight] = 0.0
+                weight_invalid = (weight_values == sentinel_weight)
+                primary_data = pix_data[primary] if is_rec_array else pix_data
+                if not np.array_equal(weight_invalid, primary_data == sentinel):
+                    wfits.close()
+                    raise ValueError("The weightfile %s must have the same valid pixels as the "
+                                     "map to degrade." % (weightfile))
+                weight_values[weight_invalid] = 0.0
                 weight_values = weight_values.reshape((1,
                                                        (nside_out//nside_coverage)**2, -1))
             else:

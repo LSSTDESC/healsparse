@@ -1,4 +1,5 @@
 import unittest
+import warnings
 import numpy.testing as testing
 import numpy as np
 import hpgeom as hpg
@@ -526,6 +527,85 @@ class DegradeMapTestCase(unittest.TestCase):
                         else:
                             testing.assert_array_equal(new_values, expected.astype(new_values.dtype))
 
+    def test_degrade_on_read_below_coverage(self):
+        """
+        Test degrade-on-read below the coverage nside.
+        """
+        nside_coverage = 32
+        nside_map = 128
+        nside_new = 8
+
+        rng = np.random.default_rng(12345)
+        # Use two separate regions; the first has some output pixels which are
+        # full, and the rest have some missing pixels.
+        pixels = np.concatenate([np.arange(1024),
+                                 1024 + rng.choice(4000, size=2000, replace=False),
+                                 100_000 + rng.choice(5000, size=2000, replace=False)])
+        cov_pixels = np.unique(pixels // (nside_map//nside_coverage)**2)[: 200]
+
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        weights = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        weights[pixels] = rng.uniform(0.5, 1.5, size=pixels.size)
+        fname_weight = os.path.join(self.test_dir, 'test_weights.hs')
+        weights.write(fname_weight)
+
+        rec_dtype = [('a', 'f4'), ('b', 'i4')]
+        for mode, reductions in [('float32', ['mean', 'median', 'sum', 'wmean']),
+                                 ('int32', ['mean', 'or', 'wmean']),
+                                 ('bool', ['mean', 'and', 'or']),
+                                 ('recarray', ['mean', 'max']),
+                                 ('wide_mask', ['and', 'or'])]:
+            values = rng.integers(1, 100, size=pixels.size)
+            if mode == 'recarray':
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, rec_dtype,
+                                                                 primary='a')
+                rec_values = np.zeros(pixels.size, dtype=rec_dtype)
+                rec_values['a'] = values
+                rec_values['b'] = values
+                sparse_map[pixels] = rec_values
+            elif mode == 'wide_mask':
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, WIDE_MASK,
+                                                                 wide_mask_maxbits=12)
+                sparse_map.set_bits_pix(pixels, [3])
+                sparse_map.set_bits_pix(pixels[::3], [10])
+            else:
+                dtype = np.dtype(mode).type
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype)
+                sparse_map[pixels] = values.astype(dtype)
+            sparse_map.metadata = {'TESTING': 1}
+
+            fname = os.path.join(self.test_dir, f'test_{mode}.hs')
+            sparse_map.write(fname)
+
+            for reduction in reductions:
+                for read_pixels in [None, cov_pixels]:
+                    with self.subTest(mode=mode, reduction=reduction, pixels=read_pixels is not None):
+                        kwargs, read_kwargs = {}, {}
+                        if reduction == 'wmean':
+                            kwargs['weights'] = healsparse.HealSparseMap.read(fname_weight,
+                                                                              pixels=read_pixels)
+                            read_kwargs['weightfile'] = fname_weight
+                        expected = healsparse.HealSparseMap.read(fname, pixels=read_pixels)
+                        expected = expected.degrade(nside_new, reduction=reduction, **kwargs)
+                        new_map, hdr = healsparse.HealSparseMap.read(fname, degrade_nside=nside_new,
+                                                                     reduction=reduction, pixels=read_pixels,
+                                                                     header=True, **read_kwargs)
+
+                        self.assertEqual(new_map.nside_sparse, nside_new)
+                        self.assertEqual(new_map.dtype, expected.dtype)
+                        self.assertEqual(new_map.sentinel, expected.sentinel)
+                        self.assertEqual(new_map.metadata['TESTING'], 1)
+                        self.assertEqual(hdr['TESTING'], 1)
+                        self.assertGreater(new_map.n_valid, 0)
+                        all_pixels = np.arange(hpg.nside_to_npixel(nside_new))
+                        testing.assert_array_equal(new_map[all_pixels], expected[all_pixels])
+
+            # Weights are only allowed with wmean.
+            with self.assertRaises(Warning):
+                healsparse.HealSparseMap.read(fname, degrade_nside=nside_new, reduction='or',
+                                              weightfile=fname_weight)
+
     def test_degrade_int_and_or_sentinel(self):
         """
         Test and/or for integer maps with different sentinels.
@@ -605,6 +685,68 @@ class DegradeMapTestCase(unittest.TestCase):
         new_map2 = healsparse.HealSparseMap.read(fname, degrade_nside=nside_new, reduction='wmean',
                                                  weightfile=fname_weight)
         testing.assert_almost_equal(new_map2.generate_healpix_map(), deg_map)
+
+    def test_degrade_on_read_weightfile(self):
+        """
+        Test that degrade-on-read uses and checks the weightfile properly.
+        """
+        nside_coverage = 32
+        nside_map = 256
+        nside_new = 64
+        npix_new = hpg.nside_to_npixel(nside_new)
+
+        rng = np.random.default_rng(12345)
+        # Leave some of the output pixels partially filled.
+        pixels = rng.choice(2000, size=1000, replace=False)
+        values = rng.integers(1, 100, size=pixels.size)
+        weight_values = rng.uniform(0.5, 1.5, size=pixels.size)
+
+        out_pixels = pixels // (nside_map//nside_new)**2
+        denominator = np.bincount(out_pixels, weights=weight_values, minlength=npix_new)
+        numerator = np.bincount(out_pixels, weights=values*weight_values, minlength=npix_new)
+        expected = np.full(npix_new, hpg.UNSEEN)
+        valid = (denominator > 0)
+        expected[valid] = numerator[valid]/denominator[valid]
+
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+        fname = os.path.join(self.test_dir, 'test_map.hs')
+        fname_weight = os.path.join(self.test_dir, 'test_weights.hs')
+
+        def _write(filename, dtype, nside, pix, vals, **kwargs):
+            m = healsparse.HealSparseMap.make_empty(nside_coverage, nside, dtype, **kwargs)
+            m[pix] = vals.astype(dtype)
+            m.write(filename, clobber=True)
+
+        def _read():
+            return healsparse.HealSparseMap.read(fname, degrade_nside=nside_new, reduction='wmean',
+                                                 weightfile=fname_weight)
+
+        # The map and weights can have different types and sentinels.
+        for dtype, sentinel in [(np.float64, None), (np.float64, -1.0), (np.float32, None),
+                                (np.int32, None), (np.int16, 0)]:
+            _write(fname, dtype, nside_map, pixels, values, sentinel=sentinel)
+            for weight_sentinel in [None, 0.0, -1.0]:
+                with self.subTest(dtype=dtype, sentinel=sentinel, weight_sentinel=weight_sentinel):
+                    _write(fname_weight, np.float64, nside_map, pixels, weight_values,
+                           sentinel=weight_sentinel)
+                    testing.assert_allclose(_read()[np.arange(npix_new)], expected, rtol=1e-6)
+
+        # The weights are required, above and below the coverage nside.
+        for nside_out in [nside_new, nside_coverage//2]:
+            self.assertRaises(ValueError, healsparse.HealSparseMap.read, fname, degrade_nside=nside_out,
+                              reduction='wmean')
+
+        # And these are not valid weights.
+        for mode, args in [
+            ('nside', (np.float64, 2*nside_map, pixels, weight_values)),
+            ('integer', (np.int32, nside_map, pixels, values)),
+            ('missing', (np.float64, nside_map, pixels[1:], weight_values[1:])),
+            ('extra', (np.float64, nside_map, np.append(pixels, np.setdiff1d(np.arange(2000), pixels)[0]),
+                       np.append(weight_values, 1.0))),
+        ]:
+            with self.subTest(mode=mode):
+                _write(fname_weight, *args)
+                self.assertRaises(ValueError, _read)
 
     def test_degrade_map_int_wmean(self):
         """
