@@ -6,6 +6,7 @@ import tempfile
 import shutil
 import os
 import warnings
+import astropy.io.fits as fits
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 
@@ -36,6 +37,42 @@ class HealsparseMocTestCase(unittest.TestCase):
 
         self.assertEqual(len(bool_map_ug.valid_pixels), len(sparse_map.valid_pixels))
         testing.assert_array_equal(bool_map_ug.valid_pixels, sparse_map.valid_pixels)
+
+    def test_moc_write_holes(self):
+        """
+        Test that small holes in large filled regions are preserved.
+        """
+        nside_coverage = 32
+        nside_map = 16384
+        nfine_per_cov = (nside_map//nside_coverage)**2
+
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        # Fill two coverage pixels (stored out of order), and put a single
+        # hole in the second.
+        sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, bool, bit_packed=True)
+        sparse_map[6*nfine_per_cov: 7*nfine_per_cov] = True
+        sparse_map[5*nfine_per_cov: 6*nfine_per_cov] = True
+        sparse_map[6*nfine_per_cov + 1000] = False
+
+        fname = os.path.join(self.test_dir, 'healsparse_moc.fits')
+
+        sparse_map.write_moc(fname)
+
+        # Expand the multi-order pixels.
+        uniq = fits.getdata(fname, ext=1)['UNIQ'].astype(np.int64)
+        pixels = []
+        for value in uniq:
+            order = (int(value).bit_length() - 3)//2
+            nsub = (nside_map//2**order)**2
+            pixel = value - 4*4**order
+            pixels.append(np.arange(pixel*nsub, (pixel + 1)*nsub))
+        pixels = np.sort(np.concatenate(pixels))
+
+        testing.assert_array_equal(pixels, np.sort(sparse_map.valid_pixels))
+        # The full coverage pixel should be a single entry.
+        self.assertIn(4*nside_coverage**2 + 5, uniq)
+        self.assertNotIn(4*nside_coverage**2 + 6, uniq)
 
     def test_moc_write_hsp_read_mocpy(self):
         """
