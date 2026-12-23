@@ -30,9 +30,9 @@ jobs:
         flake8
     - name: Test with pytest
       run: |
-        pip install mocpy
+        pip install "mocpy>=0.21.0"
         pytest
-        pip install fitsio>=1.0.5
+        pip install "fitsio>=1.0.5"
         pytest
         pip install rustfits
         pytest
