@@ -1,8 +1,11 @@
 import numpy as np
-import hpgeom as hpg
 
 from .healSparseMap import HealSparseMap
 from .healSparseCoverage import HealSparseCoverage
+from .packedBoolArray import _PackedBoolArray
+
+# Maximum number of pixels to process at a time when combining maps.
+_OPERATION_CHUNK_SIZE = 2**18
 
 
 def sum_union(map_list):
@@ -299,7 +302,9 @@ def max_intersection(map_list):
         Element-wise maximum of maps
     """
 
-    return _apply_operation(map_list, np.fmax, 0, union=False, int_only=False)
+    filler = _get_min_max_filler(map_list, 'max')
+
+    return _apply_operation(map_list, np.fmax, filler, union=False, int_only=False)
 
 
 def min_intersection(map_list):
@@ -317,7 +322,9 @@ def min_intersection(map_list):
         Element-wise minimum of maps
     """
 
-    return _apply_operation(map_list, np.fmin, -hpg.UNSEEN, union=False, int_only=False)
+    filler = _get_min_max_filler(map_list, 'min')
+
+    return _apply_operation(map_list, np.fmin, filler, union=False, int_only=False)
 
 
 def max_union(map_list):
@@ -335,7 +342,9 @@ def max_union(map_list):
         Element-wise maximum of maps
     """
 
-    return _apply_operation(map_list, np.fmax, 0, union=True, int_only=False)
+    filler = _get_min_max_filler(map_list, 'max')
+
+    return _apply_operation(map_list, np.fmax, filler, union=True, int_only=False)
 
 
 def min_union(map_list):
@@ -353,7 +362,9 @@ def min_union(map_list):
         Element-wise minimum of maps
     """
 
-    return _apply_operation(map_list, np.fmin, -hpg.UNSEEN, union=True, int_only=False)
+    filler = _get_min_max_filler(map_list, 'min')
+
+    return _apply_operation(map_list, np.fmin, filler, union=True, int_only=False)
 
 
 def ufunc_intersection(map_list, func, filler_value=0):
@@ -496,56 +507,137 @@ def _apply_operation(
     cov_map = HealSparseCoverage.make_from_pixels(nside_coverage,
                                                   nside_sparse,
                                                   cov_pix)
+    nfine_per_cov = cov_map.nfine_per_cov
+
+    # The filler value may change the datatype of the output.
+    filler = np.zeros(1, dtype=dtype) + filler_value
+
+    combined_shape = ((cov_pix.size + 1)*nfine_per_cov, )
     if is_wide_mask:
-        combined_sparse_map = np.zeros(((cov_pix.size + 1)*cov_map.nfine_per_cov,
-                                        wide_mask_width), dtype=dtype) + filler_value
-    else:
-        combined_sparse_map = np.zeros((cov_pix.size + 1)*cov_map.nfine_per_cov, dtype=dtype) + filler_value
+        combined_shape += (wide_mask_width, )
+    combined_sparse_map = np.empty(combined_shape, dtype=filler.dtype)
 
-    if union:
-        combined_sparse_map_touched = np.zeros(len(combined_sparse_map), dtype=np.bool_)
-    else:
-        combined_sparse_map_ntouch = np.zeros(len(combined_sparse_map), dtype=np.int32)
+    # Set the overflow bins to the sentinel
+    combined_sparse_map[0: nfine_per_cov] = sentinel
 
-    for m_index, m in enumerate(map_list):
-        m_valid_pixels = m.valid_pixels
+    # The maps are combined in chunks of coverage pixels, to limit the
+    # memory used by temporary arrays.  The coverage pixels of the
+    # combined map are in the same order as cov_pix.
+    n_cov_chunk = max(1, _OPERATION_CHUNK_SIZE // nfine_per_cov)
 
-        ipnest_cov = cov_map.cov_pixels(m_valid_pixels)
+    for start in range(0, cov_pix.size, n_cov_chunk):
+        cov_pix_chunk = cov_pix[start: start + n_cov_chunk]
 
-        combined_pixel_index = m_valid_pixels + cov_map[ipnest_cov]
+        # This is a view, and is updated in place.
+        combined = combined_sparse_map[(start + 1)*nfine_per_cov:
+                                       (start + 1 + cov_pix_chunk.size)*nfine_per_cov]
+        combined[:] = filler[0]
 
-        if is_wide_mask:
-            values = m.get_values_pix(m_valid_pixels)
-            for i in range(wide_mask_width):
-                combined_sparse_map[combined_pixel_index, i] = func(
-                    combined_sparse_map[combined_pixel_index, i],
-                    values[:, i])
-        else:
-            if m_index == 0 and fill_with_first_map:
-                combined_sparse_map[combined_pixel_index] = m.get_values_pix(
-                    m_valid_pixels
-                ).astype(combined_sparse_map.dtype)
+        # In union mode, these are the pixels valid in any of the maps;
+        # in intersection mode these are the pixels valid in all of the
+        # maps (so far).
+        good = np.full(len(combined), not union, dtype=np.bool_)
+
+        for m_index, m in enumerate(map_list):
+            values = _get_coverage_pixel_values(m, cov_pix_chunk)
+
+            if is_wide_mask:
+                valid = (values[:, 0] != m._sentinel)
+                for i in range(1, wide_mask_width):
+                    valid |= (values[:, i] != m._sentinel)
             else:
-                combined_sparse_map[combined_pixel_index] = func(
-                    combined_sparse_map[combined_pixel_index],
-                    m.get_values_pix(m_valid_pixels))
-        if union:
-            combined_sparse_map_touched[combined_pixel_index] = True
-        else:
-            combined_sparse_map_ntouch[combined_pixel_index] += 1
+                valid = (values != m._sentinel)
 
-    # And when we're done, those that are untouched should be set to sentinel
-    if union:
-        # In union, replace untouched fillers with sentinel
-        if filler_value != sentinel:
-            combined_sparse_map[~combined_sparse_map_touched] = sentinel
-    else:
-        # In intersection, all pixels that weren't touched all the time
-        # should be set to the sentinel
-        combined_sparse_map[combined_sparse_map_ntouch != len(map_list)] = sentinel
+            if union:
+                good |= valid
+                use = valid
+            else:
+                good &= valid
+                use = good
 
-    # And set the overflow bins to the sentinel
-    combined_sparse_map[0: cov_map.nfine_per_cov] = sentinel
+            if np.all(use):
+                # No need to make copies of the selected pixels.
+                use = slice(None)
+
+            if is_wide_mask:
+                for i in range(wide_mask_width):
+                    combined[use, i] = func(combined[use, i], values[use, i])
+            elif m_index == 0 and fill_with_first_map:
+                combined[use] = values[use].astype(combined.dtype)
+            else:
+                combined[use] = func(combined[use], values[use])
+
+        combined[~good] = sentinel
 
     return HealSparseMap(cov_map=cov_map, sparse_map=combined_sparse_map,
                          nside_sparse=nside_sparse, sentinel=sentinel)
+
+
+def _get_min_max_filler(map_list, mode):
+    """
+    Get the filler (starting) value to use when computing a minimum/maximum.
+
+    This value will never replace any value in the map, and does not
+    change the datatype of the map.
+
+    Parameters
+    ----------
+    map_list : `list` of `HealSparseMap`
+        Input list of maps; the first sets the datatype.
+    mode : `str`
+        Either ``min`` or ``max``.
+
+    Returns
+    -------
+    filler_value : `int` or `float` or `bool`
+    """
+    if len(map_list) > 0 and isinstance(map_list[0], HealSparseMap):
+        dtype = map_list[0].dtype
+        if np.issubdtype(dtype, np.floating):
+            # The np.fmin and np.fmax functions ignore NaNs.
+            return np.nan
+        elif np.issubdtype(dtype, np.integer):
+            info = np.iinfo(dtype)
+            return int(info.max) if mode == 'min' else int(info.min)
+        elif dtype == np.bool_:
+            return mode == 'min'
+
+    # Unsupported inputs will raise when the operation is applied.
+    return 0
+
+
+def _get_coverage_pixel_values(m, cov_pixels):
+    """
+    Get all the sparse map values for a list of coverage pixels.
+
+    Coverage pixels that are not in the map will be filled with the sentinel.
+
+    Parameters
+    ----------
+    m : `HealSparseMap`
+        Map to get values from.
+    cov_pixels : `np.ndarray`
+        Array of coverage pixels.
+
+    Returns
+    -------
+    values : `np.ndarray`
+        Copy of the values, with shape (len(cov_pixels)*nfine_per_cov, ) or
+        (len(cov_pixels)*nfine_per_cov, wide_mask_width) for a wide mask.
+    """
+    nfine_per_cov = m._cov_map.nfine_per_cov
+
+    # Coverage pixels that are not in the map point to block 0, which is
+    # the overflow block and is filled with the sentinel.
+    blocks = m._cov_map[cov_pixels] // nfine_per_cov + cov_pixels
+
+    if m.is_bit_packed_map:
+        # Bit-packed maps always have an integer number of bytes per
+        # coverage pixel.
+        packed = m._sparse_map.data_array.reshape((-1, nfine_per_cov // 8))[blocks]
+        return np.asarray(_PackedBoolArray(data_buffer=packed.ravel()))
+    elif m.is_wide_mask_map:
+        width = m.wide_mask_width
+        return m._sparse_map.reshape((-1, nfine_per_cov, width))[blocks].reshape((-1, width))
+    else:
+        return m._sparse_map.reshape((-1, nfine_per_cov))[blocks].ravel()
