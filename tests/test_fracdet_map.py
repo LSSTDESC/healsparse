@@ -1,5 +1,6 @@
 import unittest
 import numpy as np
+import numpy.testing as testing
 import hpgeom as hpg
 import healsparse
 
@@ -205,6 +206,21 @@ class FracdetTestCase(unittest.TestCase):
         fracdet_recompute = full_map.sum(axis=1) / nfine_per_frac
 
         np.testing.assert_array_almost_equal(fracdet_map2[:], fracdet_recompute)
+
+    def test_fracdet_map_nside_sparse(self):
+        """
+        Test fracdet_map functionality at the resolution of the map.
+        """
+        for bit_packed in [False, True]:
+            with self.subTest(bit_packed=bit_packed):
+                sparse_map = healsparse.HealSparseMap.make_empty(32, 256, np.bool_, bit_packed=bit_packed)
+                sparse_map[1000: 2000] = True
+                sparse_map[50_000: 50_010] = True
+
+                fracdet_map = sparse_map.fracdet_map(256)
+
+                testing.assert_array_equal(fracdet_map.valid_pixels, sparse_map.valid_pixels)
+                testing.assert_array_equal(fracdet_map[fracdet_map.valid_pixels], 1.0)
 
     def test_fracdet_map_raises(self):
         """

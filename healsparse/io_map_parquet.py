@@ -56,9 +56,17 @@ def _read_map_parquet(healsparse_class, filepath, pixels=None, header=False,
     """
     ds = dataset.dataset(filepath, format='parquet', partitioning='hive')
     schema = ds.schema
+    if schema.metadata is None:
+        # An empty map does not have any data files, so get the schema from
+        # the metadata file.
+        metadata_fname = os.path.join(filepath, '_common_metadata')
+        if os.path.isfile(metadata_fname):
+            schema = parquet.read_schema(metadata_fname)
     # Convert from byte strings
-    md = {key.decode(): schema.metadata[key].decode()
-          for key in schema.metadata}
+    md = {}
+    if schema.metadata is not None:
+        md = {key.decode(): schema.metadata[key].decode()
+              for key in schema.metadata}
 
     if 'healsparse::filetype' not in md:
         raise RuntimeError("Filepath %s is not a healsparse parquet map." % (filepath))
@@ -159,7 +167,10 @@ def _read_map_parquet(healsparse_class, filepath, pixels=None, header=False,
         sparse_map = np.zeros((_pixels.size + 1)*cov_map.nfine_per_cov*wmult//wdiv, dtype=dtype)
         sparse_map[: cov_map.nfine_per_cov*wmult//wdiv] = sentinel
 
-    if _pixels_io is None:
+    if _pixels.size == 0:
+        # The map is empty, so there is no data to read.
+        tab = schema.empty_table()
+    elif _pixels_io is None:
         # Read the full table
         tab = ds.to_table(columns=columns, use_threads=use_threads)
     else:

@@ -121,6 +121,44 @@ class PixelChunksTestCase(unittest.TestCase):
 
                         testing.assert_array_equal(sparse_map[np.arange(self.npix)], truth)
 
+    def test_get_ring_with_nside(self):
+        """Test getting values with higher resolution ring pixels."""
+        for chunk_size in [7, 2**20]:
+            with self.subTest(chunk_size=chunk_size), \
+                 mock.patch.object(HealSparseMap, '_pixel_chunk_size', chunk_size):
+                sparse_map = self._make_map('float32')
+                sparse_map[0: 5000] = np.arange(5000, dtype=np.float32)
+
+                nside = 4*self.nside_map
+                pixels = np.arange(0, 16*6000, 50)
+                ring_pixels = hpg.nest_to_ring(nside, pixels)
+
+                testing.assert_array_equal(sparse_map.get_values_pix(ring_pixels, nest=False, nside=nside),
+                                           sparse_map[pixels//16])
+
+    def test_bool_and_false(self):
+        """Test the and operation on boolean maps when all values are False."""
+        for mode in ['bool', 'bit_packed']:
+            with self.subTest(mode=mode):
+                sparse_map = self._make_map(mode)
+                sparse_map[0: 10] = True
+                cov_mask = sparse_map.coverage_mask.copy()
+
+                with self.assertRaises(ValueError):
+                    sparse_map.update_values_pix(np.arange(5), np.zeros(3, dtype=np.bool_), operation='and')
+
+                # This should not add coverage.
+                pixels = np.array([0, 1, self.npix - 1])
+                sparse_map.update_values_pix(pixels, np.zeros(3, dtype=np.bool_), operation='and')
+                sparse_map.update_values_pix(pixels + np.array([2, 2, 0]), False, operation='and')
+                testing.assert_array_equal(sparse_map.valid_pixels, np.arange(4, 10))
+                testing.assert_array_equal(sparse_map.coverage_mask, cov_mask)
+
+        # With a True sentinel, pixels must be set.
+        sparse_map = HealSparseMap.make_empty(self.nside_coverage, self.nside_map, np.bool_, sentinel=True)
+        sparse_map.update_values_pix(np.array([0, self.npix - 1]), False, operation='and')
+        testing.assert_array_equal(sparse_map.valid_pixels, [0, self.npix - 1])
+
     def test_repeated_pixels_raise(self):
         """Test that repeated pixels are found when they are far apart."""
         # Use a gap so that the span is larger than the number of pixels.

@@ -525,6 +525,48 @@ class DegradeMapTestCase(unittest.TestCase):
                         else:
                             testing.assert_array_equal(new_values, expected.astype(new_values.dtype))
 
+    def test_degrade_int_and_or_sentinel(self):
+        """
+        Test and/or for integer maps with different sentinels.
+        """
+        nside_coverage = 32
+        nside_map = 256
+        nside_new = 64
+        npix_new = hpg.nside_to_npixel(nside_new)
+
+        rng = np.random.default_rng(12345)
+        # The first output pixels are full, the next are partially filled.
+        pixels = np.append(np.arange(160), 160 + rng.choice(1600, size=800, replace=False))
+        values = rng.integers(1, 128, size=pixels.size)
+
+        # Pixels that are not valid have no bits set.
+        full_map = np.zeros(hpg.nside_to_npixel(nside_map), dtype=np.int64)
+        full_map[pixels] = values
+        valid = (full_map > 0).reshape((npix_new, -1)).any(axis=1)
+
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        for dtype, sentinel in [(np.int32, None), (np.int32, 0), (np.int64, -1), (np.int16, 1000)]:
+            sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype,
+                                                             sentinel=sentinel)
+            sparse_map[pixels] = values.astype(dtype)
+
+            fname = os.path.join(self.test_dir, f'test_{dtype.__name__}_{sentinel}.hs')
+            sparse_map.write(fname)
+
+            for reduction, func in [('and', np.bitwise_and), ('or', np.bitwise_or)]:
+                expected = func.reduce(full_map.reshape((npix_new, -1)), axis=1)
+                expected[~valid] = sparse_map.sentinel
+
+                for new_map in [
+                    sparse_map.degrade(nside_new, reduction=reduction),
+                    healsparse.HealSparseMap.read(fname, degrade_nside=nside_new, reduction=reduction),
+                ]:
+                    with self.subTest(dtype=dtype, sentinel=sentinel, reduction=reduction):
+                        self.assertEqual(new_map.dtype, dtype)
+                        self.assertEqual(new_map.sentinel, sparse_map.sentinel)
+                        testing.assert_array_equal(new_map[np.arange(npix_new)], expected)
+
     def test_degrade_map_wmean(self):
         """
         Test HealSparse.degrade wmean functionality with float quantities

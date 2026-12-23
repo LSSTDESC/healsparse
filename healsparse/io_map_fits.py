@@ -3,7 +3,7 @@ import numpy as np
 import hpgeom as hpg
 
 from .fits_shim import HealSparseFits, _make_header, _write_filename, _strip_header_fits_keywords
-from .utils import is_integer_value, _compute_bitshift, reduce_array, WIDE_MASK
+from .utils import is_integer_value, _compute_bitshift, reduce_array, _reduce_bitwise, WIDE_MASK
 from .healSparseCoverage import HealSparseCoverage
 from .packedBoolArray import _PackedBoolArray
 
@@ -180,6 +180,14 @@ def _read_moc_fits(healsparse_class, filename, nside_coverage):
     # This is a MOC file, NUNIQ ordering.
     with HealSparseFits(filename) as fits:
         data = fits.read_ext_data(1)
+        hdr = fits.read_ext_header(1)
+
+    if len(data) == 0:
+        # There are no pixels, so we use the resolution from the header.
+        nside_sparse = nside_coverage
+        if 'MOCORDER' in hdr:
+            nside_sparse = max(nside_coverage, 2**hdr['MOCORDER'])
+        return healsparse_class.make_empty(nside_coverage, nside_sparse, dtype=bool)
 
     order = np.floor(np.log2(data['UNIQ']//4)).astype(np.int32)//2
     index = data['UNIQ'] - 4*(4**order)
@@ -547,7 +555,7 @@ def _read_healsparse_fits_file_and_degrade(filename, pixels, nside_out, reductio
             elif issubclass(dtype_out.type, np.integer):
                 # No weights because this is going to be a bit-wise operation.
                 aux = pix_data.reshape((1, (nside_out//nside_coverage)**2, -1))
-                aux = reduce_array(aux, reduction=reduction)
+                aux = _reduce_bitwise(aux, reduction, sentinel)
             else:
                 aux = pix_data.astype(dtype_out)
                 aux[pix_data == sentinel] = np.nan
@@ -680,7 +688,8 @@ def _write_moc_fits(hsp_map, filename, clobber=False):
     tbl['UNIQ'][:] = uniq
 
     order = np.log2(tbl['UNIQ']//4).astype(np.int32)//2
-    moc_order = np.max(order)
+    # An empty map has no pixels, so use the resolution of the map.
+    moc_order = np.max(order) if order.size > 0 else max_order
 
     hdu = fits.BinTableHDU(tbl)
     hdu.header['PIXTYPE'] = 'HEALPIX'

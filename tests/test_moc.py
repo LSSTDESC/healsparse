@@ -74,6 +74,24 @@ class HealsparseMocTestCase(unittest.TestCase):
         self.assertIn(4*nside_coverage**2 + 5, uniq)
         self.assertNotIn(4*nside_coverage**2 + 6, uniq)
 
+    def test_moc_writeread_empty(self):
+        """
+        Test writing and reading a MOC file for an empty map.
+        """
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        # Also check a map with coverage but no valid pixels.
+        for i, cov_pixels in enumerate([None, [10]]):
+            sparse_map = healsparse.HealSparseMap.make_empty(32, 256, bool, cov_pixels=cov_pixels)
+
+            fname = os.path.join(self.test_dir, f'healsparse_moc_{i}.fits')
+            sparse_map.write_moc(fname)
+
+            bool_map = healsparse.HealSparseMap.read(fname, nside_coverage=32)
+            self.assertEqual(bool_map.nside_sparse, 256)
+            self.assertEqual(bool_map.nside_coverage, 32)
+            self.assertEqual(bool_map.n_valid, 0)
+
     def test_moc_write_hsp_read_mocpy(self):
         """
         Test write healsparse MOC and read with mocpy.

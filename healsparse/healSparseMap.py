@@ -3,7 +3,7 @@ import hpgeom as hpg
 import numbers
 
 from .healSparseCoverage import HealSparseCoverage
-from .utils import reduce_array, check_sentinel, _bitvals_to_packed_array
+from .utils import reduce_array, _reduce_bitwise, check_sentinel, _bitvals_to_packed_array
 from .utils import WIDE_NBIT, WIDE_MASK, PIXEL_RANGE_THRESHOLD
 from .utils import is_integer_value, _compute_bitshift, _n_valid_per_pix
 from .utils import has_duplicates, fast_unique, complement_pixel_ranges, _wide_mask_any
@@ -553,9 +553,8 @@ class HealSparseMap(object):
 
         # When None is specified, we use the sentinel value.
         no_append = False
-        if values is None or \
-           ((operation == "and") and (self.dtype == np.bool_) and (not np.any(values))):
-            if values is None and operation != 'replace':
+        if values is None:
+            if operation != 'replace':
                 raise ValueError("Can only use 'None' with 'replace' operation.")
 
             if self._is_wide_mask:
@@ -565,6 +564,9 @@ class HealSparseMap(object):
                 values[self._primary] = self._sentinel
             else:
                 values = self._sentinel
+            no_append = True
+        elif operation == 'and' and self.dtype == np.bool_ and not self._sentinel and not np.any(values):
+            # Pixels outside the coverage map are already False.
             no_append = True
 
         if operation != 'replace':
@@ -910,7 +912,7 @@ class HealSparseMap(object):
             return values.reshape(shape_out)
 
         if not nest:
-            _pix = hpg.ring_to_nest(self._nside_sparse, pixels)
+            _pix = hpg.ring_to_nest(self._nside_sparse if nside is None else nside, pixels)
         else:
             _pix = pixels
 
@@ -1720,7 +1722,7 @@ class HealSparseMap(object):
                 continue
             elif mode == 'bitwise':
                 aux = self._sparse_map[in_slice].reshape((1, n_out, nsub))
-                chunk_out = reduce_array(aux, reduction=reduction)
+                chunk_out = _reduce_bitwise(aux, reduction, self._sentinel)
             else:
                 chunk = self._sparse_map[in_slice]
                 aux = chunk.astype(aux_dtype)
@@ -1845,6 +1847,9 @@ class HealSparseMap(object):
             For boolean maps (including bit-packed), and/or will return a
             boolean map. All pixels must be `True` for the ``and`` reduction,
             so any pixels that are not valid will yield `False`.
+            Similarly, for integer maps any pixels that are not valid are
+            treated as having no bits set for the and/or reductions; if none
+            of the pixels are valid the output is set to the sentinel.
             For all other reductions, output pixels that do not contain any
             valid pixels are set to `UNSEEN`.
         weights : `HealSparseMap`, optional

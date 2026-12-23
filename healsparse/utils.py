@@ -76,6 +76,37 @@ def reduce_array(x, reduction='mean', axis=2, weights=None):
     return ret
 
 
+def _reduce_bitwise(x, reduction, sentinel):
+    """
+    Perform an and/or reduction on an array of integer or boolean map values.
+
+    Pixels that are not valid are treated as having no bits set, unless none
+    of the pixels are valid, in which case the output is the sentinel.
+
+    Parameters
+    ----------
+    x : `np.ndarray` (1, N, M)
+        Input array to reduce along the final axis.
+    reduction : `str`
+        Reduction method, ``and`` or ``or``.
+    sentinel : `int` or `bool`
+        Sentinel value of the map.
+
+    Returns
+    -------
+    out : `np.ndarray` (N, )
+    """
+    if isinstance(sentinel, (bool, np.bool_)) or sentinel == 0:
+        # The sentinel already has no bits set.
+        return reduce_array(x, reduction=reduction)
+
+    invalid = (x == sentinel)
+    out = reduce_array(np.where(invalid, x.dtype.type(0), x), reduction=reduction)
+    out[np.all(invalid, axis=2).ravel()] = sentinel
+
+    return out
+
+
 def check_sentinel(type, sentinel):
     """
     Check if the sentinel value works for the given dtype.
@@ -365,8 +396,12 @@ def _n_valid_per_pix(hspmap, nside, return_overflow):
         valid_mask = _wide_mask_any(hspmap._sparse_map, sentinel=hspmap._sentinel)
         n_valid_arr = np.sum(valid_mask.reshape(shape_new), axis=1)
     elif hspmap._is_bit_packed:
-        shape_new = ((npop_pix + 1)*nfrac_per_cov, nfine_per_nside)
-        n_valid_arr = hspmap._sparse_map.sum(shape=shape_new, axis=1)
+        if nfine_per_nside == 1:
+            # There is nothing to sum.
+            n_valid_arr = np.asarray(hspmap._sparse_map).astype(np.int64)
+        else:
+            shape_new = ((npop_pix + 1)*nfrac_per_cov, nfine_per_nside)
+            n_valid_arr = hspmap._sparse_map.sum(shape=shape_new, axis=1)
     else:
         shape_new = ((npop_pix + 1)*nfrac_per_cov,
                      nfine_per_nside)

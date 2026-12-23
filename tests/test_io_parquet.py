@@ -269,6 +269,40 @@ class ParquetIoTestCase(unittest.TestCase):
         testing.assert_array_equal(np.sort(map1.valid_pixels), valid_pixels)
         testing.assert_array_equal(map1[valid_pixels], map2[valid_pixels])
 
+    def test_parquet_writeread_empty(self):
+        """
+        Test parquet i/o for maps that are empty.
+        """
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        for name, kwargs in {
+            'float32': {'dtype': np.float32},
+            'int32': {'dtype': np.int32, 'sentinel': 0},
+            'bit_packed': {'dtype': np.bool_, 'bit_packed': True},
+            'wide_mask': {'dtype': healsparse.WIDE_MASK, 'wide_mask_maxbits': 20},
+            'recarray': {'dtype': [('a', 'f4'), ('b', 'i4')], 'primary': 'a'},
+        }.items():
+            with self.subTest(name=name):
+                sparse_map = healsparse.HealSparseMap.make_empty(32, 256, **kwargs)
+                fname = os.path.join(self.test_dir, f'healsparse_{name}.hsparquet')
+                sparse_map.write(fname, format='parquet')
+
+                sparse_map2 = healsparse.HealSparseMap.read(fname)
+                self.assertEqual(sparse_map2.dtype, sparse_map.dtype)
+                self.assertEqual(sparse_map2.nside_sparse, sparse_map.nside_sparse)
+                self.assertEqual(sparse_map2.nside_coverage, sparse_map.nside_coverage)
+                self.assertEqual(sparse_map2.sentinel, sparse_map.sentinel)
+                self.assertEqual(sparse_map2.is_bit_packed_map, sparse_map.is_bit_packed_map)
+                self.assertEqual(sparse_map2.wide_mask_maxbits, sparse_map.wide_mask_maxbits)
+                self.assertEqual(sparse_map2.n_valid, 0)
+
+                # Make sure the map can still be used.
+                values = np.ones(10, dtype=sparse_map.dtype)
+                if name == 'wide_mask':
+                    values = np.ones((10, sparse_map.wide_mask_width), dtype=sparse_map.dtype)
+                sparse_map2[0: 10] = values
+                self.assertEqual(sparse_map2.n_valid, 10)
+
     def test_parquet_degrade_on_read(self):
         """Test degrade-on-read for different types of maps."""
         nside_coverage = 32
