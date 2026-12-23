@@ -147,16 +147,13 @@ class HealSparseMap(object):
            Return the fits header metadata as well as map?  Default is False.
         degrade_nside : `int`, optional
            Degrade map to this nside on read.  None means leave as-is.
-           Not yet implemented for parquet files.
         weightfile : `str`, optional
            Floating-point map to supply weights for degrade wmean.  Must
            be a HealSparseMap (weighted degrade not supported for
            healpix degrade-on-read).
-           Not yet implemented for parquet files.
         reduction : `str`, optional
            Reduction method with degrade-on-read.
            (mean, median, std, max, min, and, or, sum, prod, wmean).
-           Not yet implemented for parquet files.
         use_threads : `bool`, optional
            Use multithreaded reading for parquet files.
         hdf5_group : `str`, optional
@@ -1640,7 +1637,8 @@ class HealSparseMap(object):
             # Allocate new map
             sparse_map_out = np.zeros(nout_total, dtype=dtype)
             mode = 'recarray'
-        elif (issubclass(self._sparse_map.dtype.type, np.integer)) and (reduction in ['and', 'or']):
+        elif self.is_integer_map and (reduction in ['and', 'or']):
+            # This includes boolean maps.
             sentinel_out = self._sentinel
             mode = 'bitwise'
         else:
@@ -1724,6 +1722,89 @@ class HealSparseMap(object):
         return HealSparseMap(cov_map=new_cov_map, sparse_map=sparse_map_out,
                              nside_sparse=nside_out, primary=self._primary, sentinel=sentinel_out)
 
+    def _degrade_bit_packed(self, nside_out, reduction='mean'):
+        """
+        Auxiliary method to reduce the resolution of a bit-packed map (which
+        is called by `degrade`).
+
+        All the valid pixels in a bit-packed map are `True`, so every
+        reduction can be computed from the number of valid pixels in each
+        output pixel, without unpacking the map.
+
+        Parameters
+        ----------
+        nside_out : `int`
+           Output Nside resolution parameter. Must be at least nside_coverage.
+        reduction : `str`
+           Reduction method (mean, median, std, max, min, and, or, sum, prod).
+
+        Returns
+        -------
+        healSparseMap : `HealSparseMap`
+           New map, at the desired resolution.  This is a boolean map (not
+           bit-packed) for the and/or reductions, and a floating-point map
+           otherwise.
+        """
+        dtype_out = np.float64
+        sentinel_out = hpg.UNSEEN
+        # The value of any output pixel with at least one valid pixel; this is
+        # None if the value depends on the number of valid pixels.
+        valid_value = None
+        if reduction in ('mean', 'median', 'max', 'min', 'prod'):
+            valid_value = 1.0
+        elif reduction == 'std':
+            valid_value = 0.0
+        elif reduction == 'sum':
+            pass
+        elif reduction in ('and', 'or'):
+            dtype_out = np.bool_
+            sentinel_out = False
+        elif reduction == 'wmean':
+            raise ValueError('Must specify weights when using wmean reduction.')
+        else:
+            raise ValueError('Reduction method %s not recognized.' % reduction)
+
+        nfine_per_cov = self._cov_map.nfine_per_cov
+        # Number of output pixels per coverage pixel.
+        nout_per_cov = 2**_compute_bitshift(self.nside_coverage, nside_out)
+        # Number of input pixels per output pixel.
+        nsub = nfine_per_cov // nout_per_cov
+
+        # Each row is one coverage pixel; the first is the overflow.
+        packed_blocks = self._sparse_map.data_array.reshape((-1, nfine_per_cov // 8))
+
+        # The output coverage pixels are in healpix order.
+        block_to_cov_index = self._cov_map._block_to_cov_index
+        blocks = np.argsort(block_to_cov_index) + 1
+        # Coverage pixels with no valid pixels are not in the output.
+        blocks = blocks[np.any(packed_blocks, axis=1)[blocks]]
+
+        cov_map_out = HealSparseCoverage.make_from_pixels(self.nside_coverage,
+                                                          nside_out,
+                                                          block_to_cov_index[blocks - 1])
+        sparse_map_out = np.empty((blocks.size + 1)*nout_per_cov, dtype=dtype_out)
+        # Set the overflow pixels.
+        sparse_map_out[: nout_per_cov] = sentinel_out
+
+        nblock_chunk = max(1, self._degrade_chunk_size // nfine_per_cov)
+
+        for start in range(0, blocks.size, nblock_chunk):
+            blocks_chunk = blocks[start: start + nblock_chunk]
+            packed = _PackedBoolArray(data_buffer=packed_blocks[blocks_chunk].ravel())
+            counts = packed.sum(shape=(blocks_chunk.size*nout_per_cov, nsub), axis=1)
+
+            out = sparse_map_out[(start + 1)*nout_per_cov: (start + 1 + blocks_chunk.size)*nout_per_cov]
+            if reduction == 'or':
+                out[:] = (counts > 0)
+            elif reduction == 'and':
+                out[:] = (counts == nsub)
+            else:
+                out[:] = counts if reduction == 'sum' else valid_value
+                out[counts == 0] = sentinel_out
+
+        return HealSparseMap(cov_map=cov_map_out, sparse_map=sparse_map_out,
+                             nside_sparse=nside_out, sentinel=sentinel_out)
+
     def degrade(self, nside_out, reduction='mean', weights=None):
         """
         Decrease the resolution of the map, i.e., increase the pixel size.
@@ -1734,6 +1815,11 @@ class HealSparseMap(object):
             Output nside resolution parameter.
         reduction : `str`, optional
             Reduction method (mean, median, std, max, min, and, or, sum, prod, wmean).
+            For boolean maps (including bit-packed), and/or will return a
+            boolean map. All pixels must be `True` for the ``and`` reduction,
+            so any pixels that are not valid will yield `False`.
+            For all other reductions, output pixels that do not contain any
+            valid pixels are set to `UNSEEN`.
         weights : `HealSparseMap`, optional
             If the reduction is `wmean` this is the map with the weights to use.
             It should have the same characteristics as the original map.
@@ -1757,12 +1843,7 @@ class HealSparseMap(object):
                     "Map degrading below nside_coverage is not supported for bit_packed maps.",
                 )
 
-            # Do coverage-pixel by coverage-pixel:
-            sparse_map_out = HealSparseMap.make_empty(self.nside_coverage, nside_out, dtype=np.float64)
-            for covpix_map in self.get_covpix_maps():
-                covpix_degrade = covpix_map.astype(np.bool_)._degrade(nside_out, reduction=reduction)
-                sparse_map_out[covpix_degrade.valid_pixels] = covpix_degrade[covpix_degrade.valid_pixels]
-            return sparse_map_out
+            return self._degrade_bit_packed(nside_out, reduction=reduction)
 
         if nside_out < self.nside_coverage:
             # The way we do the reduction requires nside_out to be >= nside_coverage

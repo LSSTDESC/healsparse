@@ -180,12 +180,12 @@ class _PackedBoolArray:
                 raise ValueError("Shape must be a list or tuple.")
             if axis is not None and axis >= len(shape):
                 raise ValueError(f"Axis {axis} is out of bounds for shape.")
-            # The shape needs to (a) the last axis must be a multiple
-            # of 8; the product needs to equal ths size.
+            # The last axis must be 4 or a multiple of 8; and the product
+            # needs to equal the size.
             if np.prod(shape) != self.size:
                 raise ValueError("Shape mismatch with array size.")
-            if shape[-1] % 8 != 0:
-                raise ValueError("Final shape index must be a multiple of 8.")
+            if shape[-1] != 4 and shape[-1] % 8 != 0:
+                raise ValueError("Final shape index must be 4 or a multiple of 8.")
             if axis == 0:
                 raise NotImplementedError("axis=0 is not supported for summation.")
 
@@ -691,7 +691,7 @@ class _PackedBoolArray:
         packed : `np.ndarray`
             Packed byte array.
         ncols_unpacked : `int`
-            Number of columns when unpacked.
+            Number of columns when unpacked. Must be 4 or a multiple of 8.
         chunk_bytes : `int`, optional
             Chunk size.
 
@@ -700,6 +700,15 @@ class _PackedBoolArray:
         bit_counts : `np.ndarray`
             Number of bit counts, reduced along the last axis.
         """
+        if ncols_unpacked == 4:
+            # Each byte contains two rows, with the first in the low bits.
+            out = np.empty(packed.size*2, dtype=np.int64)
+            for i in range(0, packed.size, chunk_bytes):
+                chunk = packed[i: i + chunk_bytes]
+                out[2*i: 2*(i + chunk.size): 2] = np.bitwise_count(chunk & 0x0F)
+                out[2*i + 1: 2*(i + chunk.size): 2] = np.bitwise_count(chunk >> 4)
+            return out
+
         nbytes = ncols_unpacked // 8
         rows = packed.reshape(-1, nbytes)
         for dt in (np.uint64, np.uint32, np.uint16, np.uint8):

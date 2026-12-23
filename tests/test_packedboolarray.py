@@ -1382,6 +1382,67 @@ class HealSparseBitPackedTestCase(unittest.TestCase):
         testing.assert_array_equal(dg.valid_pixels, dg_bool.valid_pixels)
         testing.assert_array_almost_equal(dg[dg.valid_pixels], dg_bool[dg_bool.valid_pixels])
 
+    def test_bit_packed_degrade_reductions(self):
+        """Test all reductions against the equivalent boolean map."""
+        nside_coverage = 32
+        nside_map = 1024
+
+        rng = np.random.default_rng(12345)
+        nfine_per_cov = (nside_map // nside_coverage)**2
+
+        sparse_map = HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_, bit_packed=True)
+        # Set coverage pixels out of order.
+        for cov_pix in [500, 20, 21, 3000]:
+            offsets, = np.where(rng.uniform(size=nfine_per_cov) < 0.1)
+            sparse_map[cov_pix*nfine_per_cov + offsets] = True
+        # Make some fully covered output pixels.
+        sparse_map[500*nfine_per_cov: 500*nfine_per_cov + 100] = True
+        sparse_map[600*nfine_per_cov: 601*nfine_per_cov] = True
+        # Make an empty coverage pixel.
+        sparse_map[np.arange(nfine_per_cov) + 21*nfine_per_cov] = False
+
+        sparse_map_bool = sparse_map.astype(np.bool_)
+
+        default_chunk_size = HealSparseMap._degrade_chunk_size
+        # These have 4, 16, and 1024 pixels per output pixel.
+        for nside_out in [512, 256, 32]:
+            for reduction in ['mean', 'median', 'std', 'max', 'min', 'sum', 'prod', 'and', 'or']:
+                for chunk_size in [default_chunk_size, 1]:
+                    with self.subTest(nside_out=nside_out, reduction=reduction, chunk_size=chunk_size):
+                        try:
+                            HealSparseMap._degrade_chunk_size = chunk_size
+                            dg = sparse_map.degrade(nside_out, reduction=reduction)
+                        finally:
+                            HealSparseMap._degrade_chunk_size = default_chunk_size
+                        dg_bool = sparse_map_bool.degrade(nside_out, reduction=reduction)
+
+                        self.assertEqual(dg.dtype, dg_bool.dtype)
+                        self.assertEqual(dg.sentinel, dg_bool.sentinel)
+                        # The boolean map is not in healpix order.
+                        valid_pixels = np.sort(dg_bool.valid_pixels)
+                        testing.assert_array_equal(dg.valid_pixels, valid_pixels)
+                        testing.assert_array_equal(dg[valid_pixels], dg_bool[valid_pixels])
+
+        # Degrading an empty map gives an empty map.
+        empty_map = HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_, bit_packed=True)
+        self.assertEqual(empty_map.degrade(256).n_valid, 0)
+
+        self.assertRaises(ValueError, sparse_map.degrade, 256, reduction='wmean')
+        self.assertRaises(ValueError, sparse_map.degrade, 256, reduction='not_a_reduction')
+
+    def test_bit_packed_fracdet_one_level(self):
+        """Test fracdet_map with 4 pixels per output pixel."""
+        sparse_map = HealSparseMap.make_empty(32, 1024, np.bool_, bit_packed=True)
+        pixels = np.array([0, 1, 2, 3, 4, 9, 14, 15, 5000, 5001, 5003])
+        sparse_map[pixels] = True
+
+        fracdet = sparse_map.fracdet_map(512)
+        fracdet_bool = sparse_map.astype(np.bool_).fracdet_map(512)
+
+        testing.assert_array_equal(fracdet[np.arange(4)], [1.0, 0.25, 0.25, 0.5])
+        testing.assert_array_equal(fracdet.valid_pixels, fracdet_bool.valid_pixels)
+        testing.assert_array_equal(fracdet[fracdet.valid_pixels], fracdet_bool[fracdet_bool.valid_pixels])
+
     def test_bit_packed_from_other_map(self):
         nside_coverage = 32
 
