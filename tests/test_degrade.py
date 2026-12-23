@@ -467,6 +467,64 @@ class DegradeMapTestCase(unittest.TestCase):
 
         testing.assert_almost_equal(deg_map, new_map.generate_healpix_map())
 
+    def test_degrade_sum_prod_empty(self):
+        """
+        Test that sum/prod are UNSEEN where there are no valid pixels.
+        """
+        nside_coverage = 32
+        nside_map = 256
+        nside_new = 128
+
+        # Fill part of a coverage pixel, with one partially filled output pixel.
+        pixels = np.arange(4*10 + 2)
+        valid = np.arange(11)
+        counts = np.array([4]*10 + [2])
+
+        self.test_dir = tempfile.mkdtemp(dir='./', prefix='TestHealSparse-')
+
+        rec_dtype = [('a', 'f4'), ('b', 'i4')]
+        for mode in ['float32', 'int32', 'bool', 'bit_packed', 'recarray']:
+            value = 2
+            if mode == 'recarray':
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, rec_dtype,
+                                                                 primary='a')
+                values = np.zeros(pixels.size, dtype=rec_dtype)
+                values['a'] = value
+                values['b'] = value
+                sparse_map[pixels] = values
+            elif mode in ['bool', 'bit_packed']:
+                value = 1
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                                 bit_packed=(mode == 'bit_packed'))
+                sparse_map[pixels] = True
+            else:
+                dtype = np.dtype(mode).type
+                sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, dtype)
+                sparse_map[pixels] = np.full(pixels.size, value, dtype=dtype)
+
+            fname = os.path.join(self.test_dir, f'test_{mode}.hs')
+            sparse_map.write(fname)
+
+            for reduction in ['sum', 'prod']:
+                expected = np.full(hpg.nside_to_npixel(nside_new), hpg.UNSEEN)
+                expected[valid] = value*counts if reduction == 'sum' else float(value)**counts
+
+                maps = [sparse_map.degrade(nside_new, reduction=reduction)]
+                if mode != 'bit_packed':
+                    # Degrade-on-read does not support bit-packed fits maps.
+                    maps.append(healsparse.HealSparseMap.read(fname, degrade_nside=nside_new,
+                                                              reduction=reduction))
+
+                for new_map in maps:
+                    with self.subTest(mode=mode, reduction=reduction):
+                        testing.assert_array_equal(new_map.valid_pixels, valid)
+                        new_values = new_map[np.arange(expected.size)]
+                        if mode == 'recarray':
+                            testing.assert_array_equal(new_values['a'], expected.astype(np.float32))
+                            testing.assert_array_equal(new_values['b'][valid], expected[valid])
+                        else:
+                            testing.assert_array_equal(new_values, expected.astype(new_values.dtype))
+
     def test_degrade_map_wmean(self):
         """
         Test HealSparse.degrade wmean functionality with float quantities
@@ -662,6 +720,49 @@ class DegradeMapTestCase(unittest.TestCase):
 
         # Test the coverage map generation and lookup
         testing.assert_almost_equal(deg_map, new_map.generate_healpix_map())
+
+    def test_degrade_map_bool_and_or(self):
+        """
+        Test HealSparse.degrade and/or functionality with boolean maps.
+        """
+        nside_coverage = 32
+        nside_map = 256
+
+        # Output pixel 0 is full; 1 is partially covered, 2 is empty, and
+        # 3 is full (for nside 128).
+        pixels = np.array([0, 1, 2, 3, 5, 12, 13, 14, 15])
+
+        # And one full coverage pixel.
+        nfine_per_cov = (nside_map//nside_coverage)**2
+        pixels = np.append(pixels, np.arange(nfine_per_cov) + 100*nfine_per_cov)
+
+        for bit_packed in [False, True]:
+            sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.bool_,
+                                                             bit_packed=bit_packed)
+            sparse_map[pixels] = True
+
+            # Compare to a brute-force computation over the full sky.
+            full_map = sparse_map[np.arange(hpg.nside_to_npixel(nside_map))]
+
+            for nside_out in [128, 64, 32]:
+                groups = full_map.reshape((hpg.nside_to_npixel(nside_out), -1))
+
+                for reduction, func in [('or', np.any), ('and', np.all)]:
+                    with self.subTest(bit_packed=bit_packed, nside_out=nside_out, reduction=reduction):
+                        new_map = sparse_map.degrade(nside_out, reduction=reduction)
+
+                        self.assertEqual(new_map.dtype, np.dtype(np.bool_))
+                        self.assertFalse(new_map.is_bit_packed_map)
+                        self.assertIs(new_map.sentinel, False)
+                        testing.assert_array_equal(
+                            new_map[np.arange(hpg.nside_to_npixel(nside_out))],
+                            func(groups, axis=1),
+                        )
+
+            or_map = sparse_map.degrade(128, reduction='or')
+            testing.assert_array_equal(or_map[np.arange(5)], [True, True, False, True, False])
+            and_map = sparse_map.degrade(128, reduction='and')
+            testing.assert_array_equal(and_map[np.arange(5)], [True, False, False, True, False])
 
     def setUp(self):
         self.test_dir = None
