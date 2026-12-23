@@ -655,15 +655,17 @@ def _write_moc_fits(hsp_map, filename, clobber=False):
 
     uniq = 4*(4**max_order) + pixels
 
-    uniq_map = hsp_map.make_empty(hsp_map.nside_coverage, hsp_map.nside_sparse, dtype=np.float32)
-    uniq_map[pixels] = 1.0
-
-    # Loop over orders, degrade each time, and look for pixels with full coverage.
+    # Loop over orders, and look for pixels with full coverage.
     for uniq_order in range(max_order - 1, min_uniq_order - 1, -1):
-        uniq_map = uniq_map.degrade(2**uniq_order, reduction='sum')
         pix_shift = np.right_shift(pixels, 2*(max_order - uniq_order))
+        # The valid pixels are grouped by coverage pixel, and sorted within
+        # each one.  Therefore each pixel at uniq_order is a contiguous run,
+        # and the length of the run is its number of valid pixels.  These are
+        # compared exactly so that no holes are filled.
+        edges = np.concatenate(([0], np.flatnonzero(np.diff(pix_shift)) + 1, [pixels.size]))
+        counts = np.diff(edges)
         # Check if any of the pixels at uniq_order have full coverage.
-        covered, = np.isclose(uniq_map[pix_shift], 4**(max_order - uniq_order)).nonzero()
+        covered, = np.repeat(counts == 4**(max_order - uniq_order), counts).nonzero()
         if covered.size == 0:
             # No pixels at uniq_order are fully covered, we're done.
             break

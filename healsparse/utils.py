@@ -63,6 +63,11 @@ def reduce_array(x, reduction='mean', axis=2, weights=None):
         else:
             raise ValueError('Reduction method %s not recognized.' % reduction)
 
+        if reduction in ('sum', 'prod'):
+            # The nansum/nanprod of all nans is 0/1, but no valid values
+            # should yield nan, to match the other reductions.
+            ret[np.all(np.isnan(x), axis=axis).ravel()] = np.nan
+
     return ret
 
 
@@ -328,3 +333,41 @@ def _n_valid_per_pix(hspmap, nside, return_overflow):
         n_valid_arr = n_valid_arr[1:]
 
     return coverage_pixels_ordered, nfine_per_nside, n_valid_arr
+
+
+def _check_degrade_on_read(degrade_nside, nside_sparse, weightfile, reduction):
+    """
+    Check the degrade-on-read options, and whether to use the weightfile.
+
+    Parameters
+    ----------
+    degrade_nside : `int` or `None`
+        Nside to degrade to on read.
+    nside_sparse : `int`
+        Nside of the map to read.
+    weightfile : `str` or `None`
+        Name of the file with weights.
+    reduction : `str`
+        Reduction method.
+
+    Returns
+    -------
+    use_weights : `bool`
+        True if the weightfile should be used.
+    """
+    if degrade_nside is None:
+        return False
+
+    if degrade_nside >= nside_sparse:
+        raise ValueError("Degrade nside (%d) is not smaller than sparse nside (%d)" %
+                         (degrade_nside, nside_sparse))
+
+    if weightfile is None:
+        return False
+
+    if reduction != "wmean":
+        warnings.warn("Weightfile specified but wmean reduction mode is not set. "
+                      "Ignoring weightfile.", UserWarning)
+        return False
+
+    return True

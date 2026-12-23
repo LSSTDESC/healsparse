@@ -259,6 +259,139 @@ class ParquetIoTestCase(unittest.TestCase):
 
         self.assertEqual(len(sparse_map2.valid_pixels), 5)
 
+    def _compare_maps(self, map1, map2):
+        """Compare two maps, which may have different memory layouts."""
+        self.assertEqual(map1.dtype, map2.dtype)
+        self.assertEqual(map1.nside_sparse, map2.nside_sparse)
+        self.assertEqual(map1.sentinel, map2.sentinel)
+        valid_pixels = np.sort(map2.valid_pixels)
+        self.assertGreater(valid_pixels.size, 0)
+        testing.assert_array_equal(np.sort(map1.valid_pixels), valid_pixels)
+        testing.assert_array_equal(map1[valid_pixels], map2[valid_pixels])
+
+    def test_parquet_degrade_on_read(self):
+        """Test degrade-on-read for different types of maps."""
+        nside_coverage = 32
+        nside_map = 256
+        nside_out = 64
+
+        self.test_dir = tempfile.mkdtemp(dir="./", prefix="TestHealSparse-")
+
+        rng = np.random.default_rng(12345)
+        nfine_per_cov = (nside_map//nside_coverage)**2
+
+        dtype = [("a", "f4"), ("b", "i4")]
+        configs = {
+            "float32": ({"dtype": np.float32}, ["mean", "max", "sum"]),
+            "int32": ({"dtype": np.int32}, ["mean", "or"]),
+            "bool": ({"dtype": np.bool_}, ["mean", "and", "or"]),
+            "bit_packed": ({"dtype": np.bool_, "bit_packed": True}, ["mean", "sum", "and", "or"]),
+            "recarray": ({"dtype": dtype, "primary": "a"}, ["mean"]),
+            "wide": ({"dtype": healsparse.WIDE_MASK, "wide_mask_maxbits": 12}, ["and", "or"]),
+        }
+
+        for name, (kwargs, reductions) in configs.items():
+            sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, **kwargs)
+            sparse_map.metadata = {"TESTKEY": 5}
+            # Set coverage pixels out of order.
+            for cov_pix in [100, 10, 50]:
+                use = (rng.uniform(size=nfine_per_cov) < 0.8)
+                # Ensure there are some fully covered output pixels.
+                use[: nfine_per_cov//4] = True
+                pixels, = np.where(use)
+                pixels += cov_pix*nfine_per_cov
+                if name == "wide":
+                    sparse_map.set_bits_pix(pixels, [2, 10])
+                elif name == "recarray":
+                    values = np.zeros(pixels.size, dtype=dtype)
+                    values["a"] = rng.uniform(size=pixels.size)
+                    values["b"] = rng.integers(1, 100, size=pixels.size)
+                    sparse_map[pixels] = values
+                elif sparse_map.dtype == np.bool_:
+                    sparse_map[pixels] = True
+                else:
+                    sparse_map[pixels] = rng.uniform(1, 100, size=pixels.size).astype(sparse_map.dtype)
+
+            fname = os.path.join(self.test_dir, f"healsparse_map_{name}.hsparquet")
+            sparse_map.write(fname, format="parquet")
+
+            for reduction in reductions:
+                with self.subTest(name=name, reduction=reduction):
+                    degraded = healsparse.HealSparseMap.read(fname, degrade_nside=nside_out,
+                                                             reduction=reduction)
+                    self._compare_maps(degraded, sparse_map.degrade(nside_out, reduction=reduction))
+
+                    # And read a subset of the pixels, with the header.
+                    degraded, header = healsparse.HealSparseMap.read(fname, pixels=[10, 100],
+                                                                     degrade_nside=nside_out,
+                                                                     reduction=reduction, header=True)
+                    self.assertEqual(header["TESTKEY"], 5)
+                    sub_map = healsparse.HealSparseMap.read(fname, pixels=[10, 100])
+                    self._compare_maps(degraded, sub_map.degrade(nside_out, reduction=reduction))
+                    testing.assert_array_equal(np.where(degraded.coverage_mask)[0], [10, 100])
+
+            for bad_nside in [nside_map, nside_map*2]:
+                self.assertRaises(ValueError, healsparse.HealSparseMap.read, fname, degrade_nside=bad_nside)
+
+    def test_parquet_degrade_on_read_weights(self):
+        """Test degrade-on-read with a weight map."""
+        nside_coverage = 32
+        nside_map = 256
+        nside_out = 64
+
+        self.test_dir = tempfile.mkdtemp(dir="./", prefix="TestHealSparse-")
+        fname = os.path.join(self.test_dir, "healsparse_map.hsparquet")
+
+        rng = np.random.default_rng(12345)
+        nfine_per_cov = (nside_map//nside_coverage)**2
+
+        sparse_map = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        weights = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+        # This has the same memory layout as the map; the first does not.
+        weights_ordered = healsparse.HealSparseMap.make_empty(nside_coverage, nside_map, np.float64)
+
+        pixel_lists = [cov_pix*nfine_per_cov + np.arange(0, nfine_per_cov, 3) for cov_pix in [100, 10, 50]]
+        for pixels in pixel_lists:
+            sparse_map[pixels] = rng.uniform(size=pixels.size)
+            weights_ordered[pixels] = rng.uniform(0.5, 1.5, size=pixels.size)
+        for pixels in pixel_lists[::-1]:
+            weights[pixels] = weights_ordered[pixels]
+
+        sparse_map.write(fname, format="parquet")
+
+        expected = sparse_map.degrade(nside_out, reduction="wmean", weights=weights_ordered)
+
+        for format in ["parquet", "fits"]:
+            with self.subTest(format=format):
+                fname_weight = os.path.join(self.test_dir, f"healsparse_weights.{format}")
+                weights.write(fname_weight, format=format)
+
+                degraded = healsparse.HealSparseMap.read(fname, degrade_nside=nside_out, reduction="wmean",
+                                                         weightfile=fname_weight)
+                self._compare_maps(degraded, expected)
+
+                degraded = healsparse.HealSparseMap.read(fname, degrade_nside=nside_out, reduction="wmean",
+                                                         weightfile=fname_weight, pixels=[50, 100])
+                testing.assert_array_equal(np.where(degraded.coverage_mask)[0], [50, 100])
+                testing.assert_array_equal(degraded[degraded.valid_pixels], expected[degraded.valid_pixels])
+
+        # The weights are ignored with other reductions.
+        with self.assertWarns(UserWarning):
+            degraded = healsparse.HealSparseMap.read(fname, degrade_nside=nside_out, reduction="mean",
+                                                     weightfile=fname_weight)
+        self._compare_maps(degraded, sparse_map.degrade(nside_out))
+
+        # The weights are required for wmean.
+        self.assertRaises(ValueError, healsparse.HealSparseMap.read, fname, degrade_nside=nside_out,
+                          reduction="wmean")
+
+        # The weights must match the map.
+        weights[pixel_lists[0]] = None
+        fname_weight = os.path.join(self.test_dir, "healsparse_weights_bad.hsparquet")
+        weights.write(fname_weight, format="parquet")
+        self.assertRaises(ValueError, healsparse.HealSparseMap.read, fname, degrade_nside=nside_out,
+                          reduction="wmean", weightfile=fname_weight)
+
     def setUp(self):
         self.test_dir = None
 

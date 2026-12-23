@@ -1,7 +1,7 @@
 import fsspec
 import os
 import numpy as np
-from .utils import WIDE_MASK
+from .utils import WIDE_MASK, _check_degrade_on_read
 from .packedBoolArray import _PackedBoolArray
 from .healSparseCoverage import HealSparseCoverage
 import astropy.io.fits as fits
@@ -78,12 +78,12 @@ def _write_map_hdf5(hsp_map, filepath, hdf5_group="map", clobber=False):
 
         elif hsp_map.is_wide_mask_map:
             # wide mask, save 2D values
-            sparse_map_reshape = hsp_map[name]._sparse_map.reshape(
+            sparse_map_reshape = hsp_map._sparse_map.reshape(
                 ncov_in_sparse, nfine_per_cov, hsp_map.wide_mask_width
             )
             grp.create_dataset(
                 "sparse_map",
-                data=hsp_map._sparse_map,
+                data=sparse_map_reshape,
                 chunks=(1, nfine_per_cov, hsp_map.wide_mask_width),
                 compression="gzip",
             )
@@ -143,7 +143,9 @@ def _read_map_hdf5(
     degrade_nside : `int`, optional
         Degrade map to this nside on read.
     weightfile : `str`, optional
-        Weight map for weighted degrade.
+        Floating-point map to supply weights for degrade wmean.  Must
+        be a HealSparseMap with the same valid pixels as the map to read.
+        If this is an hdf5 file it will be read from the same hdf5 group.
     reduction : `str`, optional
         Reduction method for degrade-on-read.
 
@@ -176,6 +178,13 @@ def _read_map_hdf5(
 
             # sentinel handling
             sentinel = grp.attrs["sentinel"]
+
+            use_weights = _check_degrade_on_read(degrade_nside, nside_sparse, weightfile, reduction)
+
+            if use_weights and pixels is None:
+                # The map and weights must have the same memory layout, so
+                # specify the pixels to ensure both are read in healpix order.
+                (pixels,) = np.where(cov_map.coverage_mask)
 
             if pixels is not None:
                 # check the requested pixels are ok
@@ -279,7 +288,12 @@ def _read_map_hdf5(
             )
 
             if degrade_nside is not None:
-                hsp_map = hsp_map.degrade(degrade_nside, reduction=reduction, weightfile=weightfile)
+                weights = None
+                if use_weights:
+                    weights = healsparse_class.read(weightfile, pixels=_pixels, hdf5_group=hdf5_group)
+                hsp_map = hsp_map.degrade(degrade_nside, reduction=reduction, weights=weights)
+                # The metadata is not propagated when degrading.
+                hsp_map.metadata = metadata
 
             if header:
                 hdr = fits.Header(hsp_map.metadata)

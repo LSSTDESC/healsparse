@@ -4,7 +4,7 @@ import hpgeom as hpg
 import astropy.io.fits as fits
 
 from .utils import is_integer_value, _compute_bitshift, WIDE_MASK
-from .utils import check_sentinel
+from .utils import check_sentinel, _check_degrade_on_read
 from .healSparseCoverage import HealSparseCoverage
 from .fits_shim import _make_header
 from .packedBoolArray import _PackedBoolArray
@@ -38,16 +38,12 @@ def _read_map_parquet(healsparse_class, filepath, pixels=None, header=False,
         Return the parquet metadata as well as map?  Default is False.
     degrade_nside : `int`, optional
         Degrade map to this nside on read.  None means leave as-is.
-        Not yet implemented for parquet.
     weightfile : `str`, optional
         Floating-point map to supply weights for degrade wmean.  Must
-        be a HealSparseMap (weighted degrade not supported for
-        healpix degrade-on-read).
-        Not yet implemented for parquet.
+        be a HealSparseMap with the same valid pixels as the map to read.
     reduction : `str`, optional
         Reduction method with degrade-on-read.
         (mean, median, std, max, min, and, or, sum, prod, wmean).
-        Not yet implemented for parquet.
     use_threads : `bool`, optional
         Use multithreaded reading.
 
@@ -77,6 +73,8 @@ def _read_map_parquet(healsparse_class, filepath, pixels=None, header=False,
     nside_coverage = int(md['healsparse::nside_coverage'])
     nside_io = int(md['healsparse::nside_io'])
     bitshift_io = _compute_bitshift(nside_io, nside_coverage)
+
+    use_weights = _check_degrade_on_read(degrade_nside, nside_sparse, weightfile, reduction)
 
     cov_tab = parquet.read_table(cov_fname, use_threads=use_threads)
     cov_pixels = cov_tab['cov_pix'].to_numpy()
@@ -194,6 +192,14 @@ def _read_map_parquet(healsparse_class, filepath, pixels=None, header=False,
     healsparse_map = healsparse_class(cov_map=cov_map, sparse_map=sparse_map,
                                       nside_sparse=nside_sparse, primary=primary,
                                       sentinel=sentinel)
+
+    if degrade_nside is not None:
+        weights = None
+        if use_weights:
+            # Specifying the pixels ensures that the weights have the same
+            # memory layout as the map.
+            weights = healsparse_class.read(weightfile, pixels=_pixels, use_threads=use_threads)
+        healsparse_map = healsparse_map.degrade(degrade_nside, reduction=reduction, weights=weights)
 
     if header:
         if 'healsparse::header' in md:
