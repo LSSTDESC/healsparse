@@ -225,7 +225,7 @@ def and_union(map_list):
 
 def and_intersection(map_list):
     """
-    Bitwise or a list of HealSparseMaps as an intersection.  Only pixels that
+    Bitwise and a list of HealSparseMaps as an intersection.  Only pixels that
     are valid in all the input maps will have valid values in the output.
     Only works on integer maps.
 

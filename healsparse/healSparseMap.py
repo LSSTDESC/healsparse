@@ -2852,7 +2852,16 @@ class HealSparseMap(object):
 
     def __and__(self, other):
         """
-        Perform a bitwise and with a constant.
+        Perform a bitwise and with a constant, shape, or boolean map.
+
+        For boolean maps, this may also be used with another boolean map.
+        The operation is only applied over the coverage mask of the other
+        map; any coverage pixels that are only in this map are not changed.
+        Therefore this is not commutative: ``a & b`` is not necessarily the
+        same as ``b & a``.  This is intended, so that small maps may be used to
+        modify part of a large map.  To keep only the pixels that are `True`
+        in both maps, use `healsparse.operations.and_intersection` or
+        `apply_mask`.
 
         Cannot be used with recarray maps.
         """
@@ -2875,7 +2884,16 @@ class HealSparseMap(object):
 
     def __iand__(self, other):
         """
-        Perform a bitwise and with a constant, in place.
+        Perform a bitwise and with a constant, shape, or boolean map, in place.
+
+        For boolean maps, this may also be used with another boolean map.
+        The operation is only applied over the coverage mask of the other
+        map; any coverage pixels that are only in this map are not changed.
+        Therefore this is not commutative: ``a & b`` is not necessarily the
+        same as ``b & a``.  This is intended, so that small maps may be used to
+        modify part of a large map.  To keep only the pixels that are `True`
+        in both maps, use `healsparse.operations.and_intersection` or
+        `apply_mask`.
 
         Cannot be used with recarray maps.
         """
@@ -3120,9 +3138,13 @@ class HealSparseMap(object):
     def _apply_boolean_map_operation(self, other, name, in_place=False):
         """Apply an operation to a boolean mask map.
 
+        If the other item is a map, the operation is only applied over the
+        coverage mask of that map.  This means that the ``and`` operation is
+        (intentionally) not commutative.
+
         Parameters
         ----------
-        other : `int` or `float` (or numpy equivalents)
+        other : `bool` or `HealSparseMap`
             The other item to perform the operator on.
         name : `str`
             The name of the operation: ``and``, ``or``, or ``xor``.

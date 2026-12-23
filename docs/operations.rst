@@ -157,3 +157,40 @@ For example,
 
     # Then apply the good region mask.
     combined_map &= good_region
+
+Because only the coverage mask of the RHS map is used, the ``and`` operation is **not commutative**: :code:`map1 & map2` is not necessarily the same as :code:`map2 & map1`.
+Any coverage pixels that are in the left-hand side (LHS) map but not in the RHS map are left unchanged, rather than being set to :code:`False`.
+This is intentional, so that a small map (or shape) can be used to modify one part of a large map without erasing everything else.
+The ``or`` and ``xor`` operations do not depend on the order of the maps.
+
+To keep only the pixels that are :code:`True` in both maps, use :code:`healsparse.operations.and_intersection()`, or use :code:`apply_mask()` to clear every pixel that is not :code:`True` in the mask (including those outside the coverage of the mask).
+For example,
+
+.. code-block :: python
+
+    import numpy as np
+    import healsparse
+
+    # This map covers two coverage pixels.
+    map1 = healsparse.HealSparseMap.make_empty(32, 4096, np.bool_)
+    map1[0: 10] = True
+    map1[20000: 20010] = True
+
+    # And this map covers only the first of these.
+    map2 = healsparse.HealSparseMap.make_empty(32, 4096, np.bool_)
+    map2[5: 15] = True
+
+    # The second coverage pixel of map1 is not changed.
+    print((map1 & map2).valid_pixels)
+    >>> [    5     6     7     8     9 20000 20001 20002 20003 20004 20005 20006
+     20007 20008 20009]
+
+    # But all of the coverage of map2 is also covered by map1.
+    print((map2 & map1).valid_pixels)
+    >>> [5 6 7 8 9]
+
+    # These do not depend on the coverage of the maps.
+    print(healsparse.operations.and_intersection([map1, map2]).valid_pixels)
+    >>> [5 6 7 8 9]
+    print(map1.apply_mask(map2, in_place=False).valid_pixels)
+    >>> [5 6 7 8 9]
