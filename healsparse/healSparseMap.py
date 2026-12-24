@@ -459,7 +459,7 @@ class HealSparseMap(object):
             self._sparse_map[oldsize:] = self._sparse_map[0]
 
     def update_values_pos(self, ra_or_theta, dec_or_phi, values,
-                          lonlat=True, operation='replace', check_unique=True):
+                          lonlat=True, operation='replace', check_unique=True, n_threads=1):
         """
         Update the values in the sparsemap for a list of positions.
 
@@ -482,6 +482,8 @@ class HealSparseMap(object):
             'add'; 'or', or 'and' (for bit masks).
         check_unique : `bool`, optional
             Check if input pixels are unique before 'replace' is used.
+        n_threads : `int`, optional
+            Number of threads to use for the conversion of the positions.
 
         Raises
         ------
@@ -500,6 +502,7 @@ class HealSparseMap(object):
                 ra_or_theta,
                 dec_or_phi,
                 lonlat=lonlat,
+                n_threads=n_threads,
             ),
             values,
             operation=operation,
@@ -850,7 +853,7 @@ class HealSparseMap(object):
         # A bit reset is performed with &= ~(bit1 | bit2)
         self.update_values_pix(pixels, ~value, nest=nest, operation='and')
 
-    def get_values_pos(self, ra_or_theta, dec_or_phi, lonlat=True, valid_mask=False):
+    def get_values_pos(self, ra_or_theta, dec_or_phi, lonlat=True, valid_mask=False, n_threads=1):
         """
         Get the map value for the position.  Positions may be theta/phi
         co-latitude and longitude in radians, or longitude and latitude in
@@ -867,6 +870,8 @@ class HealSparseMap(object):
            Otherwise, they are co-latitude and longitude in radians.
         valid_mask : `bool`, optional
            Return mask of True/False instead of values
+        n_threads : `int`, optional
+           Number of threads to use for the conversion of the positions.
 
         Returns
         -------
@@ -876,7 +881,8 @@ class HealSparseMap(object):
         return self.get_values_pix(hpg.angle_to_pixel(self._nside_sparse,
                                                       ra_or_theta,
                                                       dec_or_phi,
-                                                      lonlat=lonlat),
+                                                      lonlat=lonlat,
+                                                      n_threads=n_threads),
                                    valid_mask=valid_mask)
 
     def get_values_pix(self, pixels, nest=True, valid_mask=False, nside=None):
@@ -955,7 +961,7 @@ class HealSparseMap(object):
             # Just return the values
             return values
 
-    def check_bits_pos(self, ra_or_theta, dec_or_phi, bits, lonlat=True):
+    def check_bits_pos(self, ra_or_theta, dec_or_phi, bits, lonlat=True, n_threads=1):
         """
         Check the bits at the map for an array of positions.  Positions may be
         theta/phi co-latitude and longitude in radians, or longitude and
@@ -972,6 +978,8 @@ class HealSparseMap(object):
            Otherwise, they are co-latitude and longitude in radians.
         bits : `list`
            List of bits to check
+        n_threads : `int`, optional
+           Number of threads to use for the conversion of the positions.
 
         Returns
         -------
@@ -982,7 +990,8 @@ class HealSparseMap(object):
         return self.check_bits_pix(hpg.angle_to_pixel(self._nside_sparse,
                                                       ra_or_theta,
                                                       dec_or_phi,
-                                                      lonlat=lonlat),
+                                                      lonlat=lonlat,
+                                                      n_threads=n_threads),
                                    bits)
 
     def check_bits_pix(self, pixels, bits, nest=True):
@@ -1510,7 +1519,7 @@ class HealSparseMap(object):
         else:
             return int(np.count_nonzero(self._valid_mask_slice(s)))
 
-    def valid_pixels_pos(self, lonlat=True, return_pixels=False):
+    def valid_pixels_pos(self, lonlat=True, return_pixels=False, n_threads=1):
         """
         Get an array with the position of valid pixels in the sparse map.
 
@@ -1522,6 +1531,8 @@ class HealSparseMap(object):
         return_pixels: `bool`, optional
             If true, return valid_pixels / co-lat / co-lon or
             valid_pixels / lat / lon instead of lat / lon
+        n_threads : `int`, optional
+            Number of threads to use for the conversion to positions.
 
         Returns
         -------
@@ -1531,12 +1542,13 @@ class HealSparseMap(object):
             If `return_pixels = True`, valid_pixels will be returned as first element
             in tuple.
         """
+        valid_pixels = self.valid_pixels
+        lon, lat = hpg.pixel_to_angle(self.nside_sparse, valid_pixels, lonlat=lonlat, n_threads=n_threads)
+
         if return_pixels:
-            valid_pixels = self.valid_pixels
-            lon, lat = hpg.pixel_to_angle(self.nside_sparse, valid_pixels, lonlat=lonlat)
             return (valid_pixels, lon, lat)
         else:
-            return hpg.pixel_to_angle(self.nside_sparse, self.valid_pixels, lonlat=lonlat)
+            return (lon, lat)
 
     @property
     def n_valid(self):
@@ -2151,7 +2163,7 @@ class HealSparseMap(object):
 
         return new_map
 
-    def interpolate_pos(self, ra_or_theta, dec_or_phi, lonlat=True, allow_partial=False):
+    def interpolate_pos(self, ra_or_theta, dec_or_phi, lonlat=True, allow_partial=False, n_threads=1):
         """
         Return the bilinear interpolation of the map using 4 nearest neighbors.
 
@@ -2169,6 +2181,8 @@ class HealSparseMap(object):
             ignored and the output value will be the weighted average of the
             valid neighbors. Otherwise, if any neighbor is not valid then
             the interpolated value will be set to UNSEEN.
+        n_threads : `int`, optional
+            Number of threads to use for the computation of the interpolation weights.
 
         Returns
         -------
@@ -2196,11 +2210,11 @@ class HealSparseMap(object):
         chunk_size = max(1, self._pixel_chunk_size // 4)
         for start in range(0, len(a), chunk_size):
             s = slice(start, start + chunk_size)
-            values[s] = self._interpolate_pos_chunk(a[s], b[s], lonlat, allow_partial)
+            values[s] = self._interpolate_pos_chunk(a[s], b[s], lonlat, allow_partial, n_threads)
 
         return values
 
-    def _interpolate_pos_chunk(self, a, b, lonlat, allow_partial):
+    def _interpolate_pos_chunk(self, a, b, lonlat, allow_partial, n_threads):
         """
         Interpolate the map for one chunk of positions.
 
@@ -2212,6 +2226,8 @@ class HealSparseMap(object):
             Are the positions longitude/latitude?
         allow_partial : `bool`
             Ignore neighbors that are not valid?
+        n_threads : `int`
+            Number of threads to use for the interpolation weights.
 
         Returns
         -------
@@ -2221,7 +2237,13 @@ class HealSparseMap(object):
             # This is faster than np.sum() along a short axis.
             return x[:, 0] + x[:, 1] + x[:, 2] + x[:, 3]
 
-        interp_pix, interp_wgt = hpg.get_interpolation_weights(self.nside_sparse, a, b, lonlat=lonlat)
+        interp_pix, interp_wgt = hpg.get_interpolation_weights(
+            self.nside_sparse,
+            a,
+            b,
+            lonlat=lonlat,
+            n_threads=n_threads,
+        )
         aux = self.get_values_pix(interp_pix)
         out_of_bounds = (aux == self._sentinel)
         if allow_partial:

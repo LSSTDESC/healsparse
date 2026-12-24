@@ -70,6 +70,15 @@ You can retrieve the array of valid pixels or the associated positions of the va
     >>> [0.00932548 ... 0.81134431]
 
 
+When working with a large number of positions, most of the time is spent converting between positions and pixels.
+This can be sped up by using multiple threads with the :code:`n_threads` option, which is supported by all of the methods that work with positions (:code:`get_values_pos()`, :code:`update_values_pos()`, :code:`check_bits_pos()`, :code:`interpolate_pos()`, and :code:`valid_pixels_pos()`).
+The default is to use a single thread.
+
+.. code-block :: python
+
+    values = map3.get_values_pos(ra, dec, n_threads=4)
+
+
 You can convert a :code:`HealSparseMap` to a :code:`healpy` map (:code:`numpy` array) either by using a full slice (:code:`[:]`) or with the :code:`generate_healpix_map()` method.
 Do watch out, at high resolution this can blow away your memory!
 In these cases, :code:`generate_healpix_map()` can degrade the map before conversion, using a reduction function (over valid pixels) of your choosing, including :code:`mean`, :code:`median`, :code:`std`, :code:`max`, :code:`min`, :code:`and`, :code:`or`, :code:`sum`, :code:`prod` (product), and :code:`wmean` (weighted mean).
