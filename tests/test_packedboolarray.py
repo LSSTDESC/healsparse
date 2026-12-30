@@ -5,6 +5,7 @@ import tempfile
 import os
 import shutil
 import pytest
+import warnings
 
 import healsparse
 from healsparse import HealSparseMap
@@ -1576,6 +1577,25 @@ class HealSparseBitPackedTestCase(unittest.TestCase):
         if self.test_dir is not None:
             if os.path.exists(self.test_dir):
                 shutil.rmtree(self.test_dir, True)
+
+    def test_array_conversion(self):
+        """
+        Test the numpy array protocol, including dtype and copy.
+        """
+        values = np.array([1, 0, 1, 1, 0, 0, 0, 1, 1, 0], dtype=np.bool_)
+        pba = _PackedBoolArray.from_boolean_array(values)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for arr in (np.asarray(pba), np.array(pba), np.array(pba, copy=True)):
+                self.assertEqual(arr.dtype, np.bool_)
+                testing.assert_array_equal(arr, values)
+            for dtype in (np.bool_, np.int64, np.float32):
+                for arr in (np.asarray(pba, dtype=dtype), np.array(pba, dtype=dtype, copy=True)):
+                    self.assertEqual(arr.dtype, dtype)
+                    testing.assert_array_equal(arr, values.astype(dtype))
+            with self.assertRaises(ValueError):
+                np.array(pba, copy=False)
 
 
 if __name__ == '__main__':

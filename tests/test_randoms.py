@@ -103,6 +103,52 @@ class UniformRandomTestCase(unittest.TestCase):
         # And these are all in the map
         self.assertTrue(np.all(sparse_map.get_values_pos(ra_rand, dec_rand, lonlat=True) > hpg.UNSEEN))
 
+    def test_uniform_randoms_generators(self):
+        """
+        Test randoms with the new and legacy numpy random generators.
+        """
+        sparse_map = healsparse.HealSparseMap.make_empty(32, 128, dtype=np.float32)
+        sparse_map[1000: 3000] = np.float32(1.0)
+
+        for func in (healsparse.make_uniform_randoms, healsparse.make_uniform_randoms_fast):
+            for make_rng in (np.random.default_rng, np.random.RandomState):
+                with self.subTest(func=func.__name__, rng=make_rng.__name__):
+                    ra, dec = func(sparse_map, 20000, rng=make_rng(12345))
+                    self.assertEqual(ra.size, 20000)
+                    self.assertEqual(dec.size, 20000)
+                    self.assertTrue(np.all(sparse_map.get_values_pos(ra, dec, valid_mask=True)))
+
+                    # The same seed must give the same randoms.
+                    ra2, dec2 = func(sparse_map, 20000, rng=make_rng(12345))
+                    np.testing.assert_array_equal(ra2, ra)
+                    np.testing.assert_array_equal(dec2, dec)
+
+            with self.subTest(func=func.__name__, rng=None):
+                ra, dec = func(sparse_map, 1000)
+                self.assertTrue(np.all(sparse_map.get_values_pos(ra, dec, valid_mask=True)))
+
+    def test_uniform_randoms_fast_sub_pixels(self):
+        """
+        Test that the fast randoms use all the sub-pixels evenly.
+        """
+        nside_map = 128
+        sparse_map = healsparse.HealSparseMap.make_empty(32, nside_map, dtype=np.float32)
+        sparse_map[1000] = np.float32(1.0)
+
+        n_random = 16000
+        for make_rng in (np.random.default_rng, np.random.RandomState):
+            for nside_randoms in (nside_map, 2*nside_map, 4*nside_map):
+                with self.subTest(rng=make_rng.__name__, nside_randoms=nside_randoms):
+                    ra, dec = healsparse.make_uniform_randoms_fast(
+                        sparse_map, n_random, nside_randoms=nside_randoms, rng=make_rng(12345),
+                    )
+                    n_sub = (nside_randoms//nside_map)**2
+                    sub_pixels = hpg.angle_to_pixel(nside_randoms, ra, dec) - 1000*n_sub
+                    counts = np.bincount(sub_pixels, minlength=n_sub)
+                    self.assertEqual(counts.size, n_sub)
+                    expected = n_random/n_sub
+                    self.assertLessEqual(np.max(np.abs(counts - expected)), 5*np.sqrt(expected))
+
 
 if __name__ == '__main__':
     unittest.main()
