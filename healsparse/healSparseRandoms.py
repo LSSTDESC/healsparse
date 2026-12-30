@@ -1,4 +1,3 @@
-from __future__ import division, absolute_import, print_function
 import numpy as np
 import hpgeom as hpg
 import copy
@@ -18,8 +17,9 @@ def make_uniform_randoms_fast(sparse_map, n_random, nside_randoms=2**23, rng=Non
        Number of randoms to generate
     nside_randoms: `int`, optional
        Nside for pixel centers to select random points
-    rng: `np.random.RandomState`, optional
-       Pre-set Random number generator.  Default is None.
+    rng: `np.random.Generator` or `np.random.RandomState`, optional
+       Pre-set random number generator.  Default is None, which will use
+       a new generator from `np.random.default_rng()`.
 
     Returns
     -------
@@ -30,7 +30,7 @@ def make_uniform_randoms_fast(sparse_map, n_random, nside_randoms=2**23, rng=Non
     """
 
     if rng is None:
-        rng = np.random.RandomState()
+        rng = np.random.default_rng()
 
     # get the valid pixels
     valid_pixels = sparse_map.valid_pixels
@@ -41,8 +41,10 @@ def make_uniform_randoms_fast(sparse_map, n_random, nside_randoms=2**23, rng=Non
     # What is the bitshift from the sparse_map nside to nside_randoms?
     bit_shift = _compute_bitshift(sparse_map.nside_sparse, nside_randoms)
 
-    # The sub-pixels are random from bit_shift
-    sub_pixels = rng.randint(0, high=2**bit_shift - 1, size=n_random)
+    # The sub-pixels are random from bit_shift; the high value is exclusive.
+    # The legacy RandomState has randint() instead of integers().
+    integers = rng.integers if hasattr(rng, "integers") else rng.randint
+    sub_pixels = integers(0, high=2**bit_shift, size=n_random)
 
     ra_rand, dec_rand = hpg.pixel_to_angle(nside_randoms,
                                            np.left_shift(ipnest_coarse, bit_shift) + sub_pixels,
@@ -61,8 +63,9 @@ def make_uniform_randoms(sparse_map, n_random, rng=None):
        Sparse map object
     n_random: `int`
        Number of randoms to generate
-    rng: `np.random.RandomState`, optional
-       Pre-set Random number generator.  Default is None.
+    rng: `np.random.Generator` or `np.random.RandomState`, optional
+       Pre-set random number generator.  Default is None, which will use
+       a new generator from `np.random.default_rng()`.
 
     Returns
     -------
@@ -73,7 +76,7 @@ def make_uniform_randoms(sparse_map, n_random, rng=None):
     """
 
     if rng is None:
-        rng = np.random.RandomState()
+        rng = np.random.default_rng()
 
     # Generate uniform points on a unit sphere
     min_gen = 10000
